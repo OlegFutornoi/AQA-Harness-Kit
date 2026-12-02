@@ -48,6 +48,16 @@
     "maxEstimatedTokens": 0,
     "maxCostUsd": 0
   },
+  "sandbox": {
+    "mode": "local",
+    "dockerImage": "node:22-bookworm-slim",
+    "readonlyGate": true,
+    "network": "none"
+  },
+  "telemetry": {
+    "otlpEndpoint": "",
+    "memorySyncUrl": ""
+  },
   "commands": {
     "preGateSync": [],
     "verify": "npm run verify",

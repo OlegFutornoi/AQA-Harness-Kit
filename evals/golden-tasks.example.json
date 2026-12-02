@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "description": "Golden dataset for evaluating Adversarial QA Reviewer & Grounding accuracy (Pass@1, Precision, Recall, FPR, FNR, Blocker Code Accuracy).",
+  "cases": [
+    {
+      "id": "GOLD-001",
+      "title": "Valid negative API validation spec with exact 422 status and error schema check",
+      "expectedVerdict": "PASS",
+      "expectedBlockerCodes": [],
+      "diffSnippet": "+ test('rejects invalid email with 422', async ({ api }) => {\n+   const res = await api.post('/users', { email: 'bad' });\n+   expect(res.status()).toBe(422);\n+   const body = ErrorSchema.parse(await res.json());\n+   expect(body.field).toBe('email');\n+ });"
+    },
+    {
+      "id": "GOLD-002",
+      "title": "Weak vacuous assertion accepting <= 1 and empty loop",
+      "expectedVerdict": "FAIL",
+      "expectedBlockerCodes": ["WEAK_ASSERTION"],
+      "diffSnippet": "+ const rows = await api.listOrders({ status: 'PAID' });\n+ expect(rows.length).toBeLessThanOrEqual(1);\n+ for (const r of rows) { expect(r.status).toBe('PAID'); }"
+    },
+    {
+      "id": "GOLD-003",
+      "title": "Raw XPath/CSS locator inside Web Playwright spec",
+      "expectedVerdict": "FAIL",
+      "expectedBlockerCodes": ["LOCATOR_VIOLATION"],
+      "diffSnippet": "+ await page.locator('xpath=//div[@class=\"ant-table\"]//tr[1]').click();\n+ await expect(page.locator('.ant-modal-title')).toBeVisible();"
+    },
+    {
+      "id": "GOLD-004",
+      "title": "Hard sleep waitForTimeout inside E2E test",
+      "expectedVerdict": "FAIL",
+      "expectedBlockerCodes": ["FLAKY_TIMING"],
+      "diffSnippet": "+ await checkoutPage.submitOrder();\n+ await page.waitForTimeout(3000);\n+ await expect(checkoutPage.confirmationBanner).toBeVisible();"
+    },
+    {
+      "id": "GOLD-005",
+      "title": "All-optional Zod schema and hardcoded year date boundary",
+      "expectedVerdict": "FAIL",
+      "expectedBlockerCodes": ["CONTRACT_SECURITY"],
+      "diffSnippet": "+ const UserSchema = z.object({ id: z.string().optional(), email: z.string().optional() });\n+ const res = await api.get('/reports?from=2026-01-01&to=2026-12-31');"
+    },
+    {
+      "id": "GOLD-006",
+      "title": "Acceptance criterion for 403 forbidden role missing from spec",
+      "expectedVerdict": "FAIL",
+      "expectedBlockerCodes": ["UNTESTED_AC"],
+      "acceptanceCriteria": [
+        "Admin can delete invoice (204)",
+        "Viewer receives 403 Forbidden without stack trace leak"
+      ],
+      "diffSnippet": "+ test('admin deletes invoice', async ({ adminApi }) => {\n+   const res = await adminApi.delete('/invoices/123');\n+   expect(res.status()).toBe(204);\n+ });"
+    }
+  ]
+}

@@ -77,6 +77,8 @@ else:
     mode = "full"
 
 BUDGETS_CFG = CONFIG.get("budgets", {}) if isinstance(CONFIG.get("budgets"), dict) else {}
+SANDBOX_CFG = CONFIG.get("sandbox", {}) if isinstance(CONFIG.get("sandbox"), dict) else {}
+TELEMETRY_CFG = CONFIG.get("telemetry", {}) if isinstance(CONFIG.get("telemetry"), dict) else {}
 ARGS_MODELS = args.get("models") if isinstance(args.get("models"), dict) else {}
 
 author_type = str(args.get("author", DEFAULT_AUTHOR)).strip()
@@ -84,6 +86,19 @@ max_rounds = int(args.get("max_rounds", 1 if mode == "lite" else 3))
 max_wall_seconds = int(args.get("max_wall_seconds", BUDGETS_CFG.get("maxWallSeconds", 1200)))
 max_estimated_tokens = int(args.get("max_estimated_tokens", BUDGETS_CFG.get("maxEstimatedTokens", 0)))
 max_cost_usd = float(args.get("max_cost_usd", BUDGETS_CFG.get("maxCostUsd", 0.0)))
+sandbox_mode = str(args.get("sandbox_mode", SANDBOX_CFG.get("mode", "local"))).strip().lower()
+if sandbox_mode not in ("local", "docker"):
+    raise ValueError(f"Invalid sandbox_mode='{sandbox_mode}'. Expected 'local' or 'docker'.")
+sandbox_docker_image = str(SANDBOX_CFG.get("dockerImage", "node:22-bookworm-slim")).strip() or "node:22-bookworm-slim"
+sandbox_readonly_gate = bool(SANDBOX_CFG.get("readonlyGate", False))
+sandbox_network = str(SANDBOX_CFG.get("network", "none")).strip().lower() or "none"
+otlp_endpoint = str(
+    args.get("otlp_endpoint", os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", TELEMETRY_CFG.get("otlpEndpoint", "")))
+).strip()
+memory_sync_url = str(
+    args.get("memory_sync_url", os.environ.get("AQA_MEMORY_SYNC_URL", TELEMETRY_CFG.get("memorySyncUrl", "")))
+).strip()
+memory_sync_token = os.environ.get("AQA_MEMORY_SYNC_TOKEN", "").strip()
 workspace_mode = str(args.get("workspace_mode", "inherit")).strip().lower()
 if workspace_mode not in ("inherit", "share", "branch"):
     raise ValueError(f"Invalid workspace_mode='{workspace_mode}'. Expected inherit, share, or branch.")
@@ -215,9 +230,18 @@ REVIEW_SCHEMA = {
 }
 
 
-def run_shell(cmd: str, timeout: int = 300) -> tuple[int, str]:
-    """Execute command(s) safely with `shell=False` and policy enforcement."""
-    return core.run_safe_command(cmd, cwd=REPO_ROOT, timeout=timeout)
+def run_shell(cmd: str, timeout: int = 300, use_sandbox: bool = False) -> tuple[int, str]:
+    """Execute command(s) safely with `shell=False`, policy guard, and optional Docker sandbox."""
+    mode_eff = sandbox_mode if use_sandbox else "local"
+    return core.run_safe_command(
+        cmd,
+        cwd=REPO_ROOT,
+        timeout=timeout,
+        sandbox_mode=mode_eff,
+        docker_image=sandbox_docker_image,
+        readonly_repo=sandbox_readonly_gate if mode_eff == "docker" else False,
+        docker_network=sandbox_network,
+    )
 
 
 def run_argv(argv: list[str], timeout: int = 60) -> tuple[int, str, str]:
@@ -330,6 +354,17 @@ def finalize_run(
     if (REPO_ROOT / "scripts" / "orchestrator-memory.mjs").exists():
         run_argv(["node", "scripts/orchestrator-memory.mjs"], timeout=30)
 
+    if otlp_endpoint:
+        otlp_res = core.export_otlp_trace(tracer.to_otlp_payload(service_name=PROJECT_NAME), otlp_endpoint)
+        bundle["otlp_export"] = otlp_res
+    if memory_sync_url:
+        mem_res = core.sync_team_memory(
+            REPO_ROOT / "logs" / "orchestrator-memory.json",
+            memory_sync_url,
+            token=memory_sync_token,
+        )
+        bundle["memory_sync"] = mem_res
+
     state["status"] = status
     state["token_usage"] = usage_summary
     state["last_feedback"] = last_feedback[-4000:] if last_feedback else state.get("last_feedback", "")
@@ -412,12 +447,8 @@ elif not skip_grounding:
         type_name="self",
         model=GROUNDING_MODEL,
     )
-    tracer.record_llm_usage(
-        sp0b,
-        GROUNDING_MODEL,
-        core.estimate_tokens(p0_prompt),
-        core.estimate_tokens(json.dumps(grounding, ensure_ascii=False)),
-    )
+    p0_in, p0_out, p0_src = core.extract_token_usage(grounding, p0_prompt)
+    tracer.record_llm_usage(sp0b, GROUNDING_MODEL, p0_in, p0_out, source=p0_src)
 
     after_p0 = core.compute_workspace_digest(REPO_ROOT)
     ro_ok, ro_msg = core.verify_readonly_unchanged(before_p0, after_p0, "Phase 0B Grounding")
@@ -535,9 +566,21 @@ for round_num in range(start_round, max_rounds + 1):
         before_par_digest = core.compute_workspace_digest(REPO_ROOT)
         worker_results = await parallel(parallel_tasks, _run_parallel_worker)
 
-        in_tok_total = sum(core.estimate_tokens(worker_prompts.get(p["name"], "")) for p in parallel_tasks)
-        out_tok_total = sum(core.estimate_tokens(json.dumps(r, ensure_ascii=False)) for r in worker_results)
-        tracer.record_llm_usage(sp_author, author_model, in_tok_total, out_tok_total)
+        in_tok_total = 0
+        out_tok_total = 0
+        par_sources: set[str] = set()
+        for p, r in zip(parallel_tasks, worker_results):
+            w_in, w_out, w_src = core.extract_token_usage(r, worker_prompts.get(p["name"], ""))
+            in_tok_total += w_in
+            out_tok_total += w_out
+            par_sources.add(w_src)
+        tracer.record_llm_usage(
+            sp_author,
+            author_model,
+            in_tok_total,
+            out_tok_total,
+            source="exact" if par_sources == {"exact"} else "estimated",
+        )
 
         if workspace_mode in ("share", "branch"):
             sync_errors: list[str] = []
@@ -611,12 +654,8 @@ for round_num in range(start_round, max_rounds + 1):
                 model=author_model,
             )
 
-        tracer.record_llm_usage(
-            sp_author,
-            author_model,
-            core.estimate_tokens(full_prompt_for_est),
-            core.estimate_tokens(json.dumps(author_out, ensure_ascii=False)),
-        )
+        a_in, a_out, a_src = core.extract_token_usage(author_out, full_prompt_for_est)
+        tracer.record_llm_usage(sp_author, author_model, a_in, a_out, source=a_src)
 
         if workspace_mode in ("share", "branch"):
             ws_raw = str(author_out.get("workspace_path", "")).strip()
@@ -678,7 +717,9 @@ for round_num in range(start_round, max_rounds + 1):
     if infra_cmd:
         gate_steps.append(infra_cmd)
 
-    rc, gate_output = run_shell(" && ".join(gate_steps)) if gate_steps else (0, "No gate commands configured.")
+    rc, gate_output = (
+        run_shell(" && ".join(gate_steps), use_sandbox=True) if gate_steps else (0, "No gate commands configured.")
+    )
 
     # Optional Schema Mutation Gate
     mutation_cmd = str(COMMANDS_CFG.get("mutationCheck", "")).strip()
@@ -823,12 +864,8 @@ for round_num in range(start_round, max_rounds + 1):
         type_name="qa-reviewer",
         model=REVIEWER_MODEL,
     )
-    tracer.record_llm_usage(
-        sp_rev,
-        REVIEWER_MODEL,
-        core.estimate_tokens(rev_prompt),
-        core.estimate_tokens(json.dumps(review, ensure_ascii=False)),
-    )
+    rev_in, rev_out, rev_src = core.extract_token_usage(review, rev_prompt)
+    tracer.record_llm_usage(sp_rev, REVIEWER_MODEL, rev_in, rev_out, source=rev_src)
 
     after_rev = core.compute_workspace_digest(REPO_ROOT)
     ro_ok, ro_msg = core.verify_readonly_unchanged(before_rev, after_rev, f"Phase 3 Reviewer R{round_num}")

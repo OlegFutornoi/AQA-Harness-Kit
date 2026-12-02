@@ -102,9 +102,12 @@ if [[ "$UPDATE_CORE" -eq 1 ]]; then
   exit 0
 fi
 
-# 2. Blueprint & starter config
+# 2. Blueprint, starter config & golden eval example
 copy_file "$KIT_DIR/AQA_BLUEPRINT.md" "AQA_BLUEPRINT.md"
 copy_file "$KIT_DIR/aqa-harness.config.example.json" "aqa-harness.config.example.json"
+if [[ -f "$KIT_DIR/evals/golden-tasks.example.json" ]]; then
+  copy_file "$KIT_DIR/evals/golden-tasks.example.json" "evals/golden-tasks.example.json"
+fi
 
 # 3. Skills -> .agents/skills/
 while IFS= read -r -d '' file; do
@@ -125,10 +128,11 @@ while IFS= read -r -d '' file; do
   copy_file "$file" ".agents/agents/$rel"
 done < <(find "$KIT_DIR/templates/agents" -type f -print0)
 
-# Keep toolchain, AGENTS.md.tmpl, and CI templates available under .agents/.kit-incoming/templates/
+# Keep toolchain, AGENTS.md.tmpl, Dockerfile.gate, and CI templates available under .agents/.kit-incoming/templates/
 if [[ "$DRY_RUN" -eq 0 ]]; then
   mkdir -p "$INCOMING_DIR/templates"
   cp "$KIT_DIR/templates/AGENTS.md.tmpl" "$INCOMING_DIR/templates/AGENTS.md.tmpl"
+  cp "$KIT_DIR/templates/Dockerfile.gate" "$INCOMING_DIR/templates/Dockerfile.gate"
   cp -R "$KIT_DIR/templates/toolchain" "$INCOMING_DIR/templates/"
   cp -R "$KIT_DIR/templates/ci" "$INCOMING_DIR/templates/"
 fi

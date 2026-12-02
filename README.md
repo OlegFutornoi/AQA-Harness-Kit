@@ -67,7 +67,9 @@ Uses the TypeScript Compiler API to mechanically block common AI & human QA anti
 
 ---
 
-## Quick Start — Install via Git
+## Quick Start — Auto-Setup (100% Free, Zero Manual Config)
+
+You do **not** need to configure anything manually to start. `install.sh` + the `adopt-aqa-harness` skill auto-configure the entire repository for you (100% free, local, zero external paid services required).
 
 ### Step 1: Run `install.sh` in your target AQA repository
 ```bash
@@ -78,10 +80,16 @@ git clone --depth 1 https://github.com/<your-org>/aqa-harness-kit.git /tmp/aqa-k
 
 > **Safe by default:** `install.sh` NEVER overwrites existing files. Any colliding files (`AGENTS.md`, `.agents/mcp_config.json`, existing skills/agents/rules) are preserved and the kit's reference versions are staged into `.agents/.kit-incoming/` for safe 3-way merge.
 
-### Step 2: Run the Adoption Skill (`adopt-aqa-harness`)
+### Step 2: Let the Adoption Skill (`adopt-aqa-harness`) Auto-Configure Your Repo
 Open your AI agent and paste the matching prompt from [`BOOTSTRAP_PROMPT.md`](BOOTSTRAP_PROMPT.md):
-- **New project (Greenfield):** asks 3 short questions → generates `aqa-harness.config.json`, `AGENTS.md`, `.agents/`, `package.json`, ESLint/Prettier/tsconfig, Husky, CI → runs `npm run verify` & `npm run eval:harness`.
+- **New project (Greenfield):** asks 3 short questions → auto-generates `aqa-harness.config.json`, `AGENTS.md`, `.agents/`, `package.json`, ESLint/Prettier/tsconfig, Husky, CI → runs `npm run verify` & `npm run eval:harness`.
 - **Existing project (Brownfield):** audits your repo against [`AQA_BLUEPRINT.md`](AQA_BLUEPRINT.md) → classifies existing skills/agents/configs into **KEEP / MERGE / ADD / CONFLICT** → writes `plans/active/adopt-aqa-harness.md` → applies changes only after your approval.
+
+### Step 3: Verify Installation
+```bash
+node scripts/eval-harness.mjs
+```
+Expected output: `16/16 passed`. You are ready to run the orchestrator — no extra setup required.
 
 ### Updating Only the Core Engine Later
 ```bash
@@ -103,6 +111,10 @@ Every project customizes behavior in one file (`aqa-harness.config.json`):
 | `stack.layers` | Enable/disable `api`, `web`, `mobile`, `e2e` |
 | `paths.*` | Directory layout (`tests/`, `shared/`, `httpClientFile`, `plansDir`, `rules`) |
 | `authors.default` / `valid` | Default author agent and allowed parallel worker agent names |
+| `models.*` | Per-phase model routing (`grounding`, `author`, `author_fix`, `reviewer`: `inherit`, `flash_lite`, `flash`, `pro`) |
+| `budgets.*` | Hard run limits (`maxWallSeconds`, `maxEstimatedTokens`, `maxCostUsd`) |
+| `sandbox.*` | Local Phase 2 gate isolation (`mode`: `local` or `docker`, `dockerImage`, `readonlyGate`, `network`) |
+| `telemetry.*` | Optional OTLP trace export (`otlpEndpoint`) and shared memory sync (`memorySyncUrl`) |
 | `commands.verify` | Primary deterministic gate command (default: `npm run verify`) |
 | `commands.preGateSync` | Optional sync commands run before verify (e.g., test registry, wiki) |
 | `commands.infraTests` | Optional framework self-tests command |
@@ -111,6 +123,57 @@ Every project customizes behavior in one file (`aqa-harness.config.json`):
 | `openapi.caches` & `commands.openapiSync` | Optional OpenAPI spec cache paths & refresh command |
 | `audit.*` | Scan roots, extra fuzz tokens, table selector regex for `audit-tests.mjs` |
 | `tags.*` | 3-axis tag taxonomy (`productTags`, `suiteTags`, `safetyTags`) |
+
+---
+
+## Enterprise & Team Mode (Optional)
+
+Everything works locally out of the box with zero external services. When scaling across a team or CI, enable any of the following opt-in adapters via `aqa-harness.config.json` or environment variables:
+
+### 1. OTLP Trace Export & Shared Team Memory
+Export OpenTelemetry GenAI spans (`v1/traces` with phase timings, model tiers, and token/cost usage) to Grafana Tempo, Datadog, or Jaeger:
+```bash
+# Quick local Jaeger collector
+docker run -d --name jaeger -p 16686:16686 -p 4318:4318 jaegertracing/all-in-one:latest
+
+# Point the orchestrator at it (or set telemetry.otlpEndpoint in aqa-harness.config.json)
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
+```
+To share recurring blocker memory across CI and teammates, also set `AQA_MEMORY_SYNC_URL` (and optional `AQA_MEMORY_SYNC_TOKEN`) or `telemetry.memorySyncUrl`.
+
+### 2. HMAC-SHA256 Signed Evidence Bundles
+By default `evidence.json` includes a `SHA-256` integrity checksum. To make evidence bundles tamper-proof for CI/PR gates, set a secret HMAC key in your shell or CI secrets:
+```bash
+export AQA_EVIDENCE_HMAC_KEY="$(openssl rand -hex 32)"
+```
+Verify any bundle in CI before merge:
+```bash
+python3 -c "import json, pathlib, importlib.util; s=importlib.util.spec_from_file_location('c','scripts/orchestrator_core.py'); c=importlib.util.module_from_spec(s); s.loader.exec_module(c); assert c.verify_evidence_bundle(json.loads(pathlib.Path('logs/orchestrator/<run_id>/evidence.json').read_text()))"
+```
+
+### 3. E2E LLM Golden-Set Benchmark
+Measure `qa-reviewer` quality (**Recall**, **Precision**, **False Positive Rate**, **Blocker Code Accuracy**) whenever you change prompts or switch models:
+1. Copy [`evals/golden-tasks.example.json`](evals/golden-tasks.example.json) to `evals/golden-tasks.json` and add real PASS/FAIL diff cases from your repo.
+2. Run your reviewer over the cases and save outputs (`[{ "id", "verdict", "blockers" }]`) to `logs/llm-eval-results.json`.
+3. Score and enforce quality thresholds:
+```bash
+# Offline schema & scorer dry-run (0 LLM tokens)
+node scripts/eval-llm-benchmark.mjs --mode=dry-run
+
+# Score real reviewer predictions (exits 1 if quality regresses)
+node scripts/eval-llm-benchmark.mjs \
+  --golden=evals/golden-tasks.json \
+  --results=logs/llm-eval-results.json \
+  --min-recall=0.90 \
+  --max-fpr=0.10
+```
+
+### 4. Local Docker Sandbox for Phase 2 Code Gate
+Run deterministic verification (`npm run verify`, AST audits) inside an isolated, network-disabled, read-only container:
+```bash
+docker build -f templates/Dockerfile.gate -t aqa-gate-sandbox:local .
+```
+Then set `"sandbox": { "mode": "docker", "dockerImage": "aqa-gate-sandbox:local", "readonlyGate": true, "network": "none" }` in `aqa-harness.config.json`.
 
 ---
 

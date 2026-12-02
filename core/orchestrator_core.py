@@ -9,6 +9,7 @@ Reads optional project settings from `aqa-harness.config.json` at the repository
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -16,6 +17,8 @@ import shlex
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -187,22 +190,71 @@ def _split_and_chain(cmd: str) -> list[str]:
     return segments
 
 
-def run_safe_command(cmd: str, cwd: Path | None = None, timeout: int = 300) -> tuple[int, str]:
+def build_docker_sandbox_argv(
+    cmd_argv: list[str],
+    repo_root: Path,
+    image: str = "node:22-bookworm-slim",
+    readonly_repo: bool = False,
+    network: str = "none",
+    env_overrides: dict[str, str] | None = None,
+) -> list[str]:
+    """Wrap an executable argv inside a hardened ephemeral Docker sandbox."""
+    if not cmd_argv:
+        raise ValueError("POLICY_BLOCK (EMPTY_ARGV): Cannot wrap empty command in Docker sandbox.")
+    if network not in ("none", "bridge"):
+        raise ValueError(f"POLICY_BLOCK (INVALID_SANDBOX_NETWORK): Unsupported network='{network}'.")
+    mount_mode = "ro" if readonly_repo else "rw"
+    docker_argv = [
+        "docker",
+        "run",
+        "--rm",
+        f"--network={network}",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid",
+        "-v",
+        f"{repo_root.resolve()}:/workspace:{mount_mode}",
+        "-w",
+        "/workspace",
+    ]
+    for k, v in (env_overrides or {}).items():
+        docker_argv.extend(["-e", f"{k}={v}"])
+    docker_argv.append(image)
+    docker_argv.extend(cmd_argv)
+    return docker_argv
+
+
+def run_safe_command(
+    cmd: str,
+    cwd: Path | None = None,
+    timeout: int = 300,
+    sandbox_mode: str = "local",
+    docker_image: str = "node:22-bookworm-slim",
+    readonly_repo: bool = False,
+    docker_network: str = "none",
+) -> tuple[int, str]:
     """
     Execute a command (or `&&`-chained commands) WITHOUT `shell=True`.
     Supports leading `KEY=VALUE` environment variable assignments per segment.
+    When `sandbox_mode='docker'`, wraps each segment inside a hardened ephemeral Docker container.
     """
+    if sandbox_mode not in ("local", "docker"):
+        raise ValueError(f"Invalid sandbox_mode='{sandbox_mode}'. Expected 'local' or 'docker'.")
     assert_safe_command(cmd)
     segments = _split_and_chain(cmd.strip())
     if not segments:
         return 0, ""
 
+    root = cwd or Path.cwd()
     outputs: list[str] = []
     for seg in segments:
         tokens = shlex.split(seg)
         if not tokens:
             continue
         env = os.environ.copy()
+        env_overrides: dict[str, str] = {}
         idx = 0
         while idx < len(tokens):
             m = _ENV_ASSIGN_RE.match(tokens[idx])
@@ -213,6 +265,7 @@ def run_safe_command(cmd: str, cwd: Path | None = None, timeout: int = 300) -> t
                 if key.upper() == "ALLOW_PROD_MUTATIONS":
                     raise ValueError(f"POLICY_BLOCK (ALLOW_PROD_MUTATIONS_ENV): Refusing ALLOW_PROD_MUTATIONS in: {cmd}")
                 env[key] = val
+                env_overrides[key] = val
                 idx += 1
             else:
                 break
@@ -220,10 +273,23 @@ def run_safe_command(cmd: str, cwd: Path | None = None, timeout: int = 300) -> t
         if not argv:
             raise ValueError(f"POLICY_BLOCK (EMPTY_ARGV): No executable found in segment: {seg}")
 
+        exec_argv = (
+            build_docker_sandbox_argv(
+                argv,
+                repo_root=root,
+                image=docker_image,
+                readonly_repo=readonly_repo,
+                network=docker_network,
+                env_overrides=env_overrides,
+            )
+            if sandbox_mode == "docker"
+            else argv
+        )
+
         proc = subprocess.run(
-            argv,
-            cwd=str(cwd) if cwd else None,
-            env=env,
+            exec_argv,
+            cwd=str(root),
+            env=env if sandbox_mode == "local" else os.environ.copy(),
             shell=False,
             capture_output=True,
             text=True,
@@ -311,6 +377,33 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, (len(text) + 3) // 4)
+
+
+def extract_token_usage(
+    agent_result: Any,
+    prompt_text: str,
+    response_text: str = "",
+) -> tuple[int, int, str]:
+    """
+    Extract exact provider token counts from `agent_result` if present (`_usage`/`usage`),
+    otherwise fall back cleanly to deterministic estimation.
+    Returns `(input_tokens, output_tokens, source)` where source is `'exact'` or `'estimated'`.
+    """
+    usage_obj = None
+    if isinstance(agent_result, dict):
+        cand = agent_result.get("_usage") or agent_result.get("usage")
+        if isinstance(cand, dict):
+            usage_obj = cand
+    if usage_obj is not None:
+        in_raw = usage_obj.get("input_tokens", usage_obj.get("prompt_tokens"))
+        out_raw = usage_obj.get("output_tokens", usage_obj.get("completion_tokens"))
+        if isinstance(in_raw, (int, float)) and isinstance(out_raw, (int, float)) and in_raw >= 0 and out_raw >= 0:
+            return int(in_raw), int(out_raw), "exact"
+
+    resp_str = response_text or (
+        json.dumps(agent_result, ensure_ascii=False) if agent_result is not None else ""
+    )
+    return estimate_tokens(prompt_text), estimate_tokens(resp_str), "estimated"
 
 
 def estimate_cost_usd(input_tokens: int, output_tokens: int, model_tier: str | None = None) -> float:
@@ -816,7 +909,7 @@ def load_checkpoint(
 
 
 class TraceRecorder:
-    """Lightweight OpenTelemetry-compatible span recorder with GenAI token/cost telemetry (writes trace.json)."""
+    """Lightweight OpenTelemetry-compatible span recorder with GenAI token/cost telemetry & OTLP export."""
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
@@ -826,6 +919,7 @@ class TraceRecorder:
         self.total_input_tokens: int = 0
         self.total_output_tokens: int = 0
         self.total_estimated_cost_usd: float = 0.0
+        self._usage_sources: set[str] = set()
 
     def start_span(self, name: str, attributes: dict[str, Any] | None = None) -> str:
         span_id = uuid.uuid4().hex[:16]
@@ -838,14 +932,17 @@ class TraceRecorder:
         model_tier: str | None,
         input_tokens: int,
         output_tokens: int,
+        source: str = "estimated",
     ) -> dict[str, Any]:
         in_tok = max(0, int(input_tokens))
         out_tok = max(0, int(output_tokens))
         tier = (model_tier or "inherit").strip().lower()
+        src = "exact" if source == "exact" else "estimated"
         cost = estimate_cost_usd(in_tok, out_tok, tier)
         self.total_input_tokens += in_tok
         self.total_output_tokens += out_tok
         self.total_estimated_cost_usd = round(self.total_estimated_cost_usd + cost, 6)
+        self._usage_sources.add(src)
 
         usage_attrs = {
             "gen_ai.request.model": tier,
@@ -853,6 +950,7 @@ class TraceRecorder:
             "gen_ai.usage.output_tokens": out_tok,
             "gen_ai.usage.total_tokens": in_tok + out_tok,
             "gen_ai.usage.estimated_cost_usd": cost,
+            "gen_ai.usage.source": src,
         }
         entry = self._active.get(span_id)
         if entry:
@@ -860,11 +958,18 @@ class TraceRecorder:
         return usage_attrs
 
     def token_usage_summary(self) -> dict[str, Any]:
+        if self._usage_sources == {"exact"}:
+            source = "exact"
+        elif "exact" in self._usage_sources and "estimated" in self._usage_sources:
+            source = "mixed"
+        else:
+            source = "estimated"
         return {
             "input_tokens": self.total_input_tokens,
             "output_tokens": self.total_output_tokens,
             "total_tokens": self.total_input_tokens + self.total_output_tokens,
             "estimated_cost_usd": round(self.total_estimated_cost_usd, 6),
+            "source": source,
         }
 
     def end_span(self, span_id: str, status: str = "OK", attributes: dict[str, Any] | None = None) -> int:
@@ -896,6 +1001,53 @@ class TraceRecorder:
             out[s["name"]] = out.get(s["name"], 0) + int(s["duration_ms"])
         return out
 
+    @staticmethod
+    def _otlp_attr(key: str, val: Any) -> dict[str, Any]:
+        if isinstance(val, bool):
+            return {"key": key, "value": {"boolValue": val}}
+        if isinstance(val, int):
+            return {"key": key, "value": {"intValue": str(val)}}
+        if isinstance(val, float):
+            return {"key": key, "value": {"doubleValue": val}}
+        return {"key": key, "value": {"stringValue": str(val)}}
+
+    def to_otlp_payload(self, service_name: str = "aqa-orchestrator") -> dict[str, Any]:
+        """Build a standard OTLP/HTTP JSON (`v1/traces`) payload for Grafana Tempo / Datadog / Jaeger."""
+        otlp_spans: list[dict[str, Any]] = []
+        for s in self.spans:
+            status_code = 1 if s.get("status") == "OK" else 2
+            attrs = [self._otlp_attr(k, v) for k, v in (s.get("attributes") or {}).items()]
+            otlp_spans.append(
+                {
+                    "traceId": s["trace_id"],
+                    "spanId": s["span_id"],
+                    "name": s["name"],
+                    "kind": 1,
+                    "startTimeUnixNano": str(s["start_time_unix_nano"]),
+                    "endTimeUnixNano": str(s["end_time_unix_nano"]),
+                    "attributes": attrs,
+                    "status": {"code": status_code},
+                }
+            )
+        return {
+            "resourceSpans": [
+                {
+                    "resource": {
+                        "attributes": [
+                            self._otlp_attr("service.name", service_name),
+                            self._otlp_attr("aqa.run_id", self.run_id),
+                        ]
+                    },
+                    "scopeSpans": [
+                        {
+                            "scope": {"name": "aqa-harness-kit", "version": "2.1"},
+                            "spans": otlp_spans,
+                        }
+                    ],
+                }
+            ]
+        }
+
     def write(self, run_dir: Path) -> Path:
         run_dir.mkdir(parents=True, exist_ok=True)
         path = run_dir / "trace.json"
@@ -910,6 +1062,53 @@ class TraceRecorder:
         return path
 
 
+def export_otlp_trace(
+    otlp_payload: dict[str, Any],
+    endpoint: str,
+    headers: dict[str, str] | None = None,
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Non-fatal OTLP/HTTP JSON trace exporter (zero external dependencies)."""
+    url = (endpoint or "").strip()
+    if not url:
+        return {"exported": False, "skipped": True, "reason": "no endpoint"}
+    if not url.rstrip("/").endswith("/v1/traces"):
+        url = url.rstrip("/") + "/v1/traces"
+
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    body = json.dumps(otlp_payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return {"exported": True, "status_code": resp.status, "endpoint": url}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"exported": False, "error": str(exc), "endpoint": url}
+
+
+def sync_team_memory(
+    memory_path: Path,
+    sync_url: str,
+    token: str = "",
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Optional non-fatal HTTP POST sync of `orchestrator-memory.json` to a shared team endpoint."""
+    url = (sync_url or "").strip()
+    if not url or not memory_path.exists():
+        return {"synced": False, "skipped": True}
+    req_headers = {"Content-Type": "application/json"}
+    if token.strip():
+        req_headers["Authorization"] = f"Bearer {token.strip()}"
+    body = memory_path.read_bytes()
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return {"synced": True, "status_code": resp.status, "url": url}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"synced": False, "error": str(exc), "url": url}
+
+
 def append_run_ledger(repo_root: Path, entry: dict[str, Any]) -> Path:
     """Append one telemetry record to logs/orchestrator-runs.jsonl."""
     ledger = repo_root / "logs" / "orchestrator-runs.jsonl"
@@ -919,12 +1118,53 @@ def append_run_ledger(repo_root: Path, entry: dict[str, Any]) -> Path:
     return ledger
 
 
-def write_evidence_bundle(run_dir: Path, bundle: dict[str, Any]) -> tuple[Path, Path]:
-    """Persist signed evidence.json + human-readable evidence.md for PR/escalation handoff."""
+def _canonical_evidence_payload(bundle: dict[str, Any]) -> str:
+    clean = {
+        k: v
+        for k, v in bundle.items()
+        if k not in ("bundle_sha256", "bundle_signature", "signature_alg")
+    }
+    return json.dumps(clean, ensure_ascii=False, sort_keys=True)
+
+
+def verify_evidence_bundle(signed_bundle: dict[str, Any], hmac_key: str | None = None) -> bool:
+    """Verify integrity (SHA-256) and authenticity (HMAC-SHA256 when signed with key) of an evidence bundle."""
+    canonical = _canonical_evidence_payload(signed_bundle)
+    expected_sha = sha256_text(canonical)
+    if signed_bundle.get("bundle_sha256") != expected_sha:
+        return False
+
+    alg = str(signed_bundle.get("signature_alg", "sha256")).strip().lower()
+    if alg == "hmac-sha256":
+        key = hmac_key if hmac_key is not None else os.environ.get("AQA_EVIDENCE_HMAC_KEY", "")
+        if not key:
+            return False
+        expected_sig = hmac.new(key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(str(signed_bundle.get("bundle_signature", "")), expected_sig)
+
+    sig = signed_bundle.get("bundle_signature")
+    return sig is None or hmac.compare_digest(str(sig), expected_sha)
+
+
+def write_evidence_bundle(
+    run_dir: Path,
+    bundle: dict[str, Any],
+    hmac_key: str | None = None,
+) -> tuple[Path, Path]:
+    """Persist signed evidence.json (HMAC-SHA256 if key is set, else SHA-256) + human-readable evidence.md."""
     run_dir.mkdir(parents=True, exist_ok=True)
-    canonical = json.dumps(bundle, ensure_ascii=False, sort_keys=True)
+    canonical = _canonical_evidence_payload(bundle)
+    digest = sha256_text(canonical)
+    key = hmac_key if hmac_key is not None else os.environ.get("AQA_EVIDENCE_HMAC_KEY", "")
+
     signed = dict(bundle)
-    signed["bundle_sha256"] = sha256_text(canonical)
+    signed["bundle_sha256"] = digest
+    if key:
+        signed["signature_alg"] = "hmac-sha256"
+        signed["bundle_signature"] = hmac.new(key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    else:
+        signed["signature_alg"] = "sha256"
+        signed["bundle_signature"] = digest
 
     json_path = run_dir / "evidence.json"
     json_path.write_text(json.dumps(signed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -935,10 +1175,10 @@ def write_evidence_bundle(run_dir: Path, bundle: dict[str, Any]) -> tuple[Path, 
         "",
         f"- **Status:** `{signed.get('status')}`",
         f"- **Mode:** `{signed.get('mode')}` | **Rounds Used:** `{signed.get('rounds_used')}` | **Duration:** `{signed.get('total_duration_ms')} ms`",
-        f"- **Estimated Tokens:** `{usage.get('total_tokens', 0)}` (in=`{usage.get('input_tokens', 0)}`, out=`{usage.get('output_tokens', 0)}`) | **Est. Cost:** `${usage.get('estimated_cost_usd', 0.0):.4f}`",
+        f"- **Tokens ({usage.get('source', 'estimated')}):** `{usage.get('total_tokens', 0)}` (in=`{usage.get('input_tokens', 0)}`, out=`{usage.get('output_tokens', 0)}`) | **Est. Cost:** `${usage.get('estimated_cost_usd', 0.0):.4f}`",
         f"- **Base HEAD:** `{signed.get('base_head')}`",
         f"- **Diff SHA-256:** `{signed.get('diff_sha256')}`",
-        f"- **Bundle SHA-256:** `{signed['bundle_sha256']}`",
+        f"- **Signature ({signed['signature_alg']}):** `{signed['bundle_signature']}`",
         f"- **Plan:** `{signed.get('plan_path') or '(none)'}`",
         f"- **OpenAPI:** {signed.get('openapi_status', '')}",
         "",

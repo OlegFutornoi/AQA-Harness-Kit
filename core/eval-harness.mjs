@@ -168,6 +168,40 @@ good_sync = core.sync_worker_workspace(worker_repo, repo, claimed_paths=["tests/
 sync_ok = (not bad_sync["ok"] and len(bad_sync["violations"]) == 1 and good_sync["ok"] and (repo / "tests" / "api" / "orders.spec.ts").exists())
 out.append(("isolated_worker_sync_and_claims", sync_ok, "blocked out-of-claim + merged valid claim"))
 
+# 1I: OTLP/HTTP JSON payload + exact vs estimated token extraction
+in_ex, out_ex, src_ex = core.extract_token_usage({"summary": "ok", "_usage": {"input_tokens": 1200, "output_tokens": 300}}, "prompt")
+in_est, out_est, src_est = core.extract_token_usage({"summary": "ok"}, "12345678")
+otlp = tr.to_otlp_payload("eval-svc")
+otlp_ok = (
+    src_ex == "exact" and in_ex == 1200 and out_ex == 300
+    and src_est == "estimated" and in_est == 2
+    and len(otlp.get("resourceSpans", [])) == 1
+    and len(otlp["resourceSpans"][0]["scopeSpans"][0]["spans"]) == 1
+)
+out.append(("otlp_payload_and_exact_usage", otlp_ok, f"exact=({in_ex},{out_ex}) otlp_spans=1"))
+
+# 1J: HMAC-SHA256 evidence signing, verification, and tamper detection
+ev_j, _ = core.write_evidence_bundle(run_dir, {"run_id": "hmac-eval", "status": "PASSED"}, hmac_key="super-secret-eval-key")
+ev_data = json.loads(ev_j.read_text(encoding="utf-8"))
+hmac_valid = ev_data.get("signature_alg") == "hmac-sha256" and core.verify_evidence_bundle(ev_data, hmac_key="super-secret-eval-key")
+tampered = dict(ev_data)
+tampered["status"] = "FAILED"
+hmac_catches_tamper = not core.verify_evidence_bundle(tampered, hmac_key="super-secret-eval-key")
+hmac_catches_wrong_key = not core.verify_evidence_bundle(ev_data, hmac_key="wrong-key")
+out.append(("hmac_evidence_signing_and_verify", hmac_valid and hmac_catches_tamper and hmac_catches_wrong_key, "signed + tamper/key rejected"))
+
+# 1K: Hardened Docker sandbox argv builder
+dk_argv = core.build_docker_sandbox_argv(["npm", "run", "verify"], repo, image="aqa-gate:local", readonly_repo=True, network="none")
+dk_ok = (
+    dk_argv[0] == "docker"
+    and "--network=none" in dk_argv
+    and "--cap-drop=ALL" in dk_argv
+    and "--read-only" in dk_argv
+    and "--security-opt=no-new-privileges" in dk_argv
+    and any(a.endswith(":/workspace:ro") for a in dk_argv)
+)
+out.append(("docker_sandbox_argv_hardening", dk_ok, "network=none + cap-drop=ALL + ro mount"))
+
 print(json.dumps(out))
 `;
 
