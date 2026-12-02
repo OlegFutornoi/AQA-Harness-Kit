@@ -1,0 +1,16 @@
+{
+  "prepare": "husky",
+  "format": "prettier --write .",
+  "format:check": "prettier --check .",
+  "lint": "eslint .",
+  "typecheck": "tsc --noEmit",
+  "audit:tests": "node scripts/audit-tests.mjs",
+  "verify": "npm run format:check && npm run lint && npm run typecheck && npm run audit:tests",
+  "eval:harness": "node scripts/eval-harness.mjs",
+  "memory:brief": "node scripts/orchestrator-memory.mjs --brief",
+  "report:orchestrator": "node scripts/orchestrator-metrics.mjs",
+  "report:flakes": "node scripts/flake-tracker.mjs report",
+  "flakes:record": "node scripts/flake-tracker.mjs record",
+  "gc:check": "node scripts/gc-hygiene.mjs",
+  "run:compact": "node scripts/compact-run.mjs --"
+}

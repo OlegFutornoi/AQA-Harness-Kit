@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "projectName": "my-aqa-project",
+  "stack": {
+    "language": "typescript",
+    "layers": {
+      "api": true,
+      "web": true,
+      "mobile": false,
+      "e2e": false
+    }
+  },
+  "paths": {
+    "testsRoot": "tests",
+    "apiTestsDir": "tests/api",
+    "webTestsDir": "tests/web",
+    "mobileTestsDir": "tests/mobile",
+    "e2eTestsDir": "tests/e2e",
+    "sharedDir": "shared",
+    "schemasPattern": "shared/api/*/schemas",
+    "httpClientFile": "shared/api/httpClient.ts",
+    "plansDir": "plans/active",
+    "rules": [
+      ".agents/rules/aqa-standards.md",
+      ".agents/rules/coding-guardrails.md"
+    ],
+    "generatedDiffPrefixes": [
+      "docs/test-registry.md",
+      "docs/test-registry.json",
+      "docs/repo-map.md",
+      "wiki/",
+      "package-lock.json",
+      "pnpm-lock.yaml"
+    ]
+  },
+  "authors": {
+    "default": "api-web-qa",
+    "valid": ["api-web-qa", "mobile-qa", "self"]
+  },
+  "commands": {
+    "preGateSync": [],
+    "verify": "npm run verify",
+    "infraTests": "",
+    "mutationCheck": "",
+    "affectedSelector": "",
+    "openapiSync": "",
+    "openapiLookupHint": ""
+  },
+  "openapi": {
+    "maxAgeHours": 24,
+    "caches": []
+  },
+  "audit": {
+    "scanRoots": ["tests", "shared", "config", "scripts"],
+    "extraFuzzTokens": [],
+    "bannedTableRowSelectorRegex": "\\.ant-table-body\\s+tbody\\s+tr\\b",
+    "mobileScreenPattern": "/screens/"
+  },
+  "tags": {
+    "productTags": ["@api", "@web"],
+    "suiteTags": ["@smoke", "@regression"],
+    "safetyTags": ["@prod_safe", "@mutating"]
+  }
+}

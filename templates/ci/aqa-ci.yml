@@ -1,0 +1,19 @@
+name: AQA Zero-Trust Verify (Manual)
+
+# Manual trigger only by default — prevents unexpected CI runs or environment hits.
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+      - run: npm run eval:harness
+      - run: npm run gc:check

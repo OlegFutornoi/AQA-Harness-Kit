@@ -1,0 +1,22 @@
+# {{PROJECT_NAME}} — Agent Orchestration & Stage Routing
+
+This repository uses the **AQA Harness Kit** stage-based Zero-Trust QA workflow configured via [aqa-harness.config.json](aqa-harness.config.json). Activate **only** the agent role and skills required for the current stage.
+
+| Stage | Agent Role | Required Skills (`.agents/skills/`) | Primary Scope |
+| --- | --- | --- | --- |
+| **1. Plan** | [qa-planner](.agents/agents/qa-planner.md) | `zero-trust-planning` | `plans/active/` |
+| **2A. API / Web** | [api-web-qa](.agents/agents/api-web-qa.md) | `verification-before-completion`, `token-efficiency` | `shared/api/`, `shared/web/`, `tests/api/`, `tests/web/` |
+| **2B. Mobile (Optional)** | [mobile-qa](.agents/agents/mobile-qa.md) | `verification-before-completion`, `token-efficiency` | `tests/mobile/`, `shared/helpers/` |
+| **3. Code Review** | [qa-reviewer](.agents/agents/qa-reviewer.md) | `zero-trust-review`, `verification-before-completion` | All changed files + `npm run verify` |
+| **4. Commit** | Active Agent | `git-commit` | Secret scan, format, lint, typecheck, `audit:tests`, commit |
+
+## Project Standards
+
+- **Mandatory Mode Prefix (`task` vs `feat`):**
+  - Message starting with **`task`** (case-insensitive) → **100% `FULL` mode**: MUST execute the complete multi-stage pipeline (`qa-planner` + `verify-plan.mjs` → `run_workflow` with [scripts/qa-orchestrator.py](scripts/qa-orchestrator.py): Phase 0 Grounding → Phase 1 Author → Phase 2 Deterministic Code Gate → Phase 3 Independent Read-Only `qa-reviewer` with digest guard, Two-Strike circuit breaker, OTel `trace.json`, and signed Evidence Bundle). **NEVER** bypass `qa-orchestrator.py` or self-review in `task` mode.
+  - Message starting with **`feat`** (case-insensitive) → **`LITE` mode**: fast track for small/isolated tweaks (short plan or direct edit + `npm run verify`).
+- **Harness Quality & Hygiene Commands:** `npm run verify`, `npm run eval:harness`, `npm run report:orchestrator`, `npm run memory:brief`, `npm run gc:check`.
+- All stages MUST follow [.agents/rules/aqa-standards.md](.agents/rules/aqa-standards.md) and [.agents/rules/coding-guardrails.md](.agents/rules/coding-guardrails.md).
+- **Zero-Trust Verification:** Never rely on an author agent's self-report. Every change MUST pass `npm run verify` (including `scripts/audit-tests.mjs` AST anti-cheat rules). Every newly discovered agent mistake MUST become a mechanical rule in `scripts/audit-tests.mjs` or `eslint.config.mjs`.
+- **Plan-as-Source-of-Truth & Strict Chat Brevity:** Active work lives in `plans/active/*.md` with ordered `- [ ]` checkboxes and full ticket URL (`> **Source of Truth:** ...`). Put all checklists, tables, and detailed analysis in the plan file — in chat reply in **1–2 concise sentences** with a clickable link to the plan.
+- **Feature `README.md`:** Every test feature folder containing `*.spec.ts` MUST include a concise `README.md` with Run Commands first, then a short coverage summary.
