@@ -83,6 +83,7 @@ const passAt1Runs = runs.filter((r) => r.status === 'PASSED' && Number(r.rounds_
 const noGoRuns = runs.filter((r) => r.status === 'BLOCKED_NO_GO');
 const breakerRuns = runs.filter((r) => r.status === 'CIRCUIT_BREAKER');
 const readonlyViolations = runs.filter((r) => r.status === 'READONLY_VIOLATION');
+const budgetExceededRuns = runs.filter((r) => r.status === 'BUDGET_EXCEEDED');
 
 const durations = runs
     .map((r) => Number(r.total_duration_ms) || 0)
@@ -92,11 +93,21 @@ const durations = runs
 const avgRounds =
     totalRuns > 0 ? Number((runs.reduce((acc, r) => acc + (Number(r.rounds_used) || 0), 0) / totalRuns).toFixed(2)) : 0;
 
+let totalTokensSum = 0;
+let totalCostUsdSum = 0;
+let runsWithUsage = 0;
+
 const phaseBuckets = new Map();
-const blockerCounts = new Map();
+const blockerCodeCounts = new Map();
 const gateFailureCounts = new Map();
 
 for (const run of runs) {
+    if (run.token_usage && typeof run.token_usage === 'object') {
+        totalTokensSum += Number(run.token_usage.total_tokens) || 0;
+        totalCostUsdSum += Number(run.token_usage.estimated_cost_usd) || 0;
+        runsWithUsage += 1;
+    }
+
     const timings = run.phase_timings_ms && typeof run.phase_timings_ms === 'object' ? run.phase_timings_ms : {};
     for (const [phaseName, ms] of Object.entries(timings)) {
         const normalizedPhase = phaseName.replace(/Round \d+\/\d+\s*[—-]\s*/i, 'Round — ');
@@ -105,8 +116,15 @@ for (const run of runs) {
     }
 
     for (const b of Array.isArray(run.reviewer_blockers) ? run.reviewer_blockers : []) {
-        const key = String(b).trim().slice(0, 120);
-        if (key) blockerCounts.set(key, (blockerCounts.get(key) || 0) + 1);
+        let key = '';
+        if (b && typeof b === 'object') {
+            key = String(b.code || 'OTHER').trim().toUpperCase();
+        } else {
+            const rawStr = String(b || '').trim();
+            const m = rawStr.match(/^\[([A-Z_]+)\]/);
+            key = m ? m[1] : rawStr.slice(0, 120);
+        }
+        if (key) blockerCodeCounts.set(key, (blockerCodeCounts.get(key) || 0) + 1);
     }
 
     for (const gf of Array.isArray(run.gate_failures) ? run.gate_failures : []) {
@@ -125,7 +143,7 @@ for (const [phaseName, values] of phaseBuckets.entries()) {
     };
 }
 
-const topBlockers = [...blockerCounts.entries()]
+const topBlockers = [...blockerCodeCounts.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 10)
     .map(([reason, count]) => ({ reason, count }));
@@ -145,7 +163,15 @@ const summary = {
     blockedNoGoCount: noGoRuns.length,
     circuitBreakerCount: breakerRuns.length,
     readonlyViolationCount: readonlyViolations.length,
+    budgetExceededCount: budgetExceededRuns.length,
     avgRounds,
+    tokenUsage: {
+        runsWithUsage,
+        totalTokens: totalTokensSum,
+        avgTokensPerRun: runsWithUsage > 0 ? Math.round(totalTokensSum / runsWithUsage) : 0,
+        totalEstimatedCostUsd: Number(totalCostUsdSum.toFixed(4)),
+        avgEstimatedCostUsd: runsWithUsage > 0 ? Number((totalCostUsdSum / runsWithUsage).toFixed(4)) : 0,
+    },
     durationMs: {
         p50: percentile(durations, 50),
         p95: percentile(durations, 95),
@@ -167,9 +193,14 @@ if (outputJson) {
             `Runs: ${totalRuns} | Pass Rate: ${summary.passRatePct}% (${summary.passedCount}/${totalRuns}) | Pass@1: ${summary.passAt1RatePct}% (${summary.passAt1Count}/${totalRuns})`
         );
         console.log(
-            `Avg Rounds: ${avgRounds} | NO_GO: ${summary.blockedNoGoCount} | Two-Strike Breaker: ${summary.circuitBreakerCount} | Read-Only Violations: ${summary.readonlyViolationCount}`
+            `Avg Rounds: ${avgRounds} | NO_GO: ${summary.blockedNoGoCount} | Two-Strike Breaker: ${summary.circuitBreakerCount} | RO Violations: ${summary.readonlyViolationCount} | Budget Exceeded: ${summary.budgetExceededCount}`
         );
         console.log(`Duration: p50=${summary.durationMs.p50}ms | p95=${summary.durationMs.p95}ms`);
+        if (runsWithUsage > 0) {
+            console.log(
+                `Est. Usage: avg=${summary.tokenUsage.avgTokensPerRun} tok/run | avgCost=$${summary.tokenUsage.avgEstimatedCostUsd.toFixed(4)} | totalCost=$${summary.tokenUsage.totalEstimatedCostUsd.toFixed(4)}`
+            );
+        }
         if (topBlockers.length > 0) {
             console.log('\nTop Reviewer Blockers:');
             for (const b of topBlockers.slice(0, 5)) {

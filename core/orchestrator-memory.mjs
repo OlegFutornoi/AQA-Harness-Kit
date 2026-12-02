@@ -89,13 +89,34 @@ function extractFlakyTests(filePath) {
 }
 
 const runs = readJsonl(ledgerPath).slice(-100);
-const blockerFreq = new Map();
+const blockerByCode = new Map();
 const gateFreq = new Map();
+
+function parseBlocker(raw) {
+    if (raw && typeof raw === 'object') {
+        const code = String(raw.code || 'OTHER').trim().toUpperCase() || 'OTHER';
+        const file = String(raw.file || '(general)').trim() || '(general)';
+        const reason = String(raw.reason || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+        return { code, label: `${file}: ${reason || '(no reason)'}` };
+    }
+    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    const m = text.match(/^\[([A-Z_]+)\]\s*(.*)$/);
+    if (m) {
+        return { code: m[1], label: m[2].slice(0, 140) };
+    }
+    return { code: 'OTHER', label: text.slice(0, 140) };
+}
 
 for (const run of runs) {
     for (const b of Array.isArray(run.reviewer_blockers) ? run.reviewer_blockers : []) {
-        const clean = String(b).replace(/\s+/g, ' ').trim().slice(0, 140);
-        if (clean) blockerFreq.set(clean, (blockerFreq.get(clean) || 0) + 1);
+        const parsed = parseBlocker(b);
+        if (!parsed.label) continue;
+        const entry = blockerByCode.get(parsed.code) || { code: parsed.code, count: 0, examples: [] };
+        entry.count += 1;
+        if (entry.examples.length < 2 && !entry.examples.includes(parsed.label)) {
+            entry.examples.push(parsed.label);
+        }
+        blockerByCode.set(parsed.code, entry);
     }
     for (const g of Array.isArray(run.gate_failures) ? run.gate_failures : []) {
         const clean = String(g).replace(/\s+/g, ' ').trim().slice(0, 140);
@@ -103,10 +124,15 @@ for (const run of runs) {
     }
 }
 
-const recurringBlockers = [...blockerFreq.entries()]
-    .sort((a, b) => b[1] - a[1])
+const recurringBlockers = [...blockerByCode.values()]
+    .sort((a, b) => b.count - a.count)
     .slice(0, 6)
-    .map(([pattern, count]) => ({ pattern, count }));
+    .map(({ code, count, examples }) => ({
+        code,
+        count,
+        pattern: `[${code}] ${examples[0] || ''}`.trim(),
+        examples,
+    }));
 
 const recurringGateFailures = [...gateFreq.entries()]
     .sort((a, b) => b[1] - a[1])

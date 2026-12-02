@@ -37,6 +37,17 @@
     "default": "api-web-qa",
     "valid": ["api-web-qa", "mobile-qa", "self"]
   },
+  "models": {
+    "grounding": "inherit",
+    "author": "inherit",
+    "author_fix": "flash",
+    "reviewer": "pro"
+  },
+  "budgets": {
+    "maxWallSeconds": 1200,
+    "maxEstimatedTokens": 0,
+    "maxCostUsd": 0
+  },
   "commands": {
     "preGateSync": [],
     "verify": "npm run verify",

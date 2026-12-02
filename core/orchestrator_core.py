@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -30,19 +31,46 @@ DEFAULT_GENERATED_DIFF_PREFIXES = (
 )
 
 DANGEROUS_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("PROD_ENV_ASSIGNMENT", re.compile(r"\bTEST_ENV\s*=\s*['\"]?prod\b", re.IGNORECASE)),
-    ("PROD_CLI_FLAG", re.compile(r"--env(?:=|\s+)['\"]?prod\b", re.IGNORECASE)),
+    ("PROD_ENV_ASSIGNMENT", re.compile(r"\bTEST_ENV\s*=\s*['\"]?pro['\"]*d\b", re.IGNORECASE)),
+    ("PROD_CLI_FLAG", re.compile(r"--env(?:=|\s+)['\"]?pro['\"]*d\b", re.IGNORECASE)),
     ("ALLOW_PROD_MUTATIONS_FLAG", re.compile(r"--allow-prod-mutations\b", re.IGNORECASE)),
     ("ALLOW_PROD_MUTATIONS_ENV", re.compile(r"\bALLOW_PROD_MUTATIONS\s*=", re.IGNORECASE)),
     ("PROD_NPM_SCRIPT", re.compile(r"\bnpm\s+run\s+test:prod\b", re.IGNORECASE)),
     ("GIT_PUSH", re.compile(r"\bgit\s+push\b", re.IGNORECASE)),
     ("GIT_RESET_HARD", re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE)),
+    ("GIT_CLEAN_FORCE", re.compile(r"\bgit\s+clean\s+-[a-zA-Z]*f", re.IGNORECASE)),
     ("DESTRUCTIVE_RM_ROOT", re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(?:\s|$)", re.IGNORECASE)),
-    ("PIPE_TO_SHELL", re.compile(r"\b(?:curl|wget)\b[^|]*\|\s*(?:ba)?sh\b", re.IGNORECASE)),
+    ("PIPE_TO_SHELL", re.compile(r"\b(?:curl|wget|base64)\b[^|]*\|\s*(?:ba)?sh\b", re.IGNORECASE)),
+    ("SHELL_EVAL", re.compile(r"(?:^|[;&|]\s*)eval\s+", re.IGNORECASE)),
+    ("CMD_SUBSTITUTION", re.compile(r"\$\(|`")),
 )
 
 DEFAULT_VALID_AUTHORS = {"api-web-qa", "mobile-qa", "self"}
 SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+BLOCKER_CODES: tuple[str, ...] = (
+    "UNTESTED_AC",
+    "WEAK_ASSERTION",
+    "LOCATOR_VIOLATION",
+    "FLAKY_TIMING",
+    "CONTRACT_SECURITY",
+    "DOC_DRIFT",
+    "SCOPE_CREEP",
+    "OTHER",
+)
+
+VALID_MODEL_TIERS: tuple[str, ...] = ("inherit", "flash_lite", "flash", "pro")
+
+# Conservative approximate USD per 1M tokens for offline budget/telemetry estimation
+MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
+    "flash_lite": (0.10, 0.40),
+    "flash": (0.30, 1.20),
+    "pro": (2.50, 10.00),
+    "inherit": (2.50, 10.00),
+}
+
+_UNQUOTED_SHELL_META_RE = re.compile(r"[;|<>]|(?<!&)&(?!&)")
+_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
 def load_harness_config(repo_root: Path | None = None) -> dict[str, Any]:
@@ -105,13 +133,262 @@ def validate_run_id(run_id: str) -> str:
 
 
 def assert_safe_command(cmd: str) -> None:
-    """Block prod-targeting or destructive commands before execution."""
+    """Block prod-targeting, obfuscated, or destructive commands before execution."""
     text = (cmd or "").strip()
     if not text:
         return
     for code, pattern in DANGEROUS_CMD_PATTERNS:
         if pattern.search(text):
             raise ValueError(f"POLICY_BLOCK ({code}): Refusing to execute unsafe command: {text}")
+
+
+def _split_and_chain(cmd: str) -> list[str]:
+    """Split a command string on unquoted `&&` while rejecting other unquoted shell metacharacters."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                i += 1
+                buf.append(cmd[i])
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+            seg = "".join(buf).strip()
+            if not seg:
+                raise ValueError(f"POLICY_BLOCK (INVALID_CHAIN): Empty segment in command: {cmd}")
+            segments.append(seg)
+            buf = []
+            i += 2
+            continue
+        if _UNQUOTED_SHELL_META_RE.match(ch) or (ch == "&" and (i + 1 >= n or cmd[i + 1] != "&")):
+            raise ValueError(
+                f"POLICY_BLOCK (SHELL_METACHAR): Unquoted shell operator '{ch}' is blocked (use argv-safe commands or &&): {cmd}"
+            )
+        buf.append(ch)
+        i += 1
+    if quote is not None:
+        raise ValueError(f"POLICY_BLOCK (UNCLOSED_QUOTE): Unterminated quote in command: {cmd}")
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def run_safe_command(cmd: str, cwd: Path | None = None, timeout: int = 300) -> tuple[int, str]:
+    """
+    Execute a command (or `&&`-chained commands) WITHOUT `shell=True`.
+    Supports leading `KEY=VALUE` environment variable assignments per segment.
+    """
+    assert_safe_command(cmd)
+    segments = _split_and_chain(cmd.strip())
+    if not segments:
+        return 0, ""
+
+    outputs: list[str] = []
+    for seg in segments:
+        tokens = shlex.split(seg)
+        if not tokens:
+            continue
+        env = os.environ.copy()
+        idx = 0
+        while idx < len(tokens):
+            m = _ENV_ASSIGN_RE.match(tokens[idx])
+            if m and idx + 1 < len(tokens):
+                key, val = m.group(1), m.group(2)
+                if key.upper() == "TEST_ENV" and val.strip().lower() == "prod":
+                    raise ValueError(f"POLICY_BLOCK (PROD_ENV_ASSIGNMENT): Refusing TEST_ENV=prod in: {cmd}")
+                if key.upper() == "ALLOW_PROD_MUTATIONS":
+                    raise ValueError(f"POLICY_BLOCK (ALLOW_PROD_MUTATIONS_ENV): Refusing ALLOW_PROD_MUTATIONS in: {cmd}")
+                env[key] = val
+                idx += 1
+            else:
+                break
+        argv = tokens[idx:]
+        if not argv:
+            raise ValueError(f"POLICY_BLOCK (EMPTY_ARGV): No executable found in segment: {seg}")
+
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        if combined.strip():
+            outputs.append(combined)
+        if proc.returncode != 0:
+            return proc.returncode, "\n".join(outputs)[-8000:]
+
+    return 0, "\n".join(outputs)[-8000:]
+
+
+def normalize_blocker(raw: Any) -> dict[str, str]:
+    """Normalize a reviewer blocker (structured dict or legacy string) into `{code, file, reason}`."""
+    if isinstance(raw, dict):
+        code = str(raw.get("code", "OTHER")).strip().upper()
+        if code not in BLOCKER_CODES:
+            code = "OTHER"
+        fpath = str(raw.get("file", "")).strip() or "(general)"
+        reason = re.sub(r"\s+", " ", str(raw.get("reason", "")).strip())
+        return {"code": code, "file": fpath, "reason": reason or "(no reason provided)"}
+
+    text = re.sub(r"\s+", " ", str(raw or "").strip())
+    m = re.match(r"^\[([A-Z_]+)\]\s*(?:([^:\s]+)\s*:\s*)?(.*)$", text)
+    if m and m.group(1) in BLOCKER_CODES:
+        return {
+            "code": m.group(1),
+            "file": (m.group(2) or "").strip() or "(general)",
+            "reason": (m.group(3) or text).strip(),
+        }
+    return {"code": "OTHER", "file": "(general)", "reason": text or "(empty blocker)"}
+
+
+def format_blocker(blocker: dict[str, str] | str) -> str:
+    b = normalize_blocker(blocker)
+    return f"[{b['code']}] {b['file']}: {b['reason']}"
+
+
+def review_blockers_signature(blockers: list[Any]) -> str:
+    """Stable Two-Strike signature over canonical `(code, file)` taxonomy + normalized reason."""
+    normalized = [normalize_blocker(b) for b in blockers]
+    canonical_parts = sorted(f"{b['code']}|{b['file']}|{b['reason'][:120].lower()}" for b in normalized)
+    return normalize_failure_signature("REVIEW", " || ".join(canonical_parts))
+
+
+def resolve_phase_model(
+    config: dict[str, Any] | None,
+    args_models: dict[str, Any] | None,
+    phase_key: str,
+    round_num: int = 1,
+) -> str | None:
+    """
+    Resolve model tier (`flash_lite`, `flash`, `pro`, or `None` for inherit) for an orchestrator phase.
+    Supports `author_fix` override on rounds >= 2, falling back to `author`.
+    """
+    cfg_models = (config or {}).get("models") if isinstance((config or {}).get("models"), dict) else {}
+    ovr_models = args_models if isinstance(args_models, dict) else {}
+
+    keys = [phase_key]
+    if phase_key == "author" and round_num >= 2:
+        keys = ["author_fix", "author"]
+
+    raw_val = ""
+    for k in keys:
+        if k in ovr_models and str(ovr_models[k]).strip():
+            raw_val = str(ovr_models[k]).strip().lower()
+            break
+        if k in cfg_models and str(cfg_models[k]).strip():
+            raw_val = str(cfg_models[k]).strip().lower()
+            break
+
+    if not raw_val or raw_val == "inherit":
+        return None
+    if raw_val not in VALID_MODEL_TIERS:
+        raise ValueError(
+            f"Invalid model tier '{raw_val}' for phase '{phase_key}'. Allowed: {', '.join(VALID_MODEL_TIERS)}."
+        )
+    return raw_val
+
+
+def estimate_tokens(text: str) -> int:
+    """Fast deterministic token estimator (~4 chars/token) for offline budgeting & telemetry."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def estimate_cost_usd(input_tokens: int, output_tokens: int, model_tier: str | None = None) -> float:
+    tier = (model_tier or "inherit").strip().lower()
+    in_rate, out_rate = MODEL_RATES_PER_1M.get(tier, MODEL_RATES_PER_1M["inherit"])
+    cost = (max(0, input_tokens) * in_rate + max(0, output_tokens) * out_rate) / 1_000_000.0
+    return round(cost, 6)
+
+
+def sync_worker_workspace(
+    worker_root: Path,
+    target_root: Path,
+    claimed_paths: list[str] | None = None,
+    base_head: str | None = None,
+) -> dict[str, Any]:
+    """
+    Deterministically validate and sync changes from an isolated worker workspace (`share`/`branch`)
+    back into `target_root`.
+    If `claimed_paths` is provided, rejects the entire worker sync if ANY touched file is outside claims.
+    """
+    w_root = worker_root.resolve()
+    t_root = target_root.resolve()
+    if not w_root.exists() or not w_root.is_dir():
+        return {"ok": False, "error": f"Worker workspace does not exist: {w_root}", "violations": []}
+    if w_root == t_root:
+        return {"ok": True, "synced_files": [], "deleted_files": [], "same_workspace": True}
+
+    tracked, untracked, raw_status = list_changed_and_untracked(w_root)
+    committed_diff: list[str] = []
+    if base_head and base_head != "UNKNOWN":
+        rc_d, out_d = _git(["diff", "--name-only", base_head, "HEAD"], cwd=w_root)
+        if rc_d == 0 and out_d.strip():
+            committed_diff = [f.strip() for f in out_d.splitlines() if f.strip() and not f.strip().startswith("logs/")]
+
+    deleted_set: set[str] = set()
+    for line in raw_status.splitlines():
+        if len(line) >= 4 and ("D" in line[:2]):
+            fpath = line[3:].strip().strip('"')
+            if not fpath.startswith("logs/"):
+                deleted_set.add(fpath)
+    if base_head and base_head != "UNKNOWN":
+        rc_del, out_del = _git(["diff", "--name-status", base_head, "HEAD"], cwd=w_root)
+        if rc_del == 0:
+            for line in out_del.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[0].startswith("D"):
+                    deleted_set.add(parts[1].strip())
+
+    all_touched = sorted(set(tracked + untracked + committed_diff) | deleted_set)
+    if claimed_paths is not None:
+        violations = [f for f in all_touched if not any(path_within_claim(f, claim) for claim in claimed_paths)]
+        if violations:
+            return {
+                "ok": False,
+                "error": f"Worker modified files outside claimed paths {claimed_paths}: {violations}",
+                "violations": violations,
+            }
+
+    synced_files: list[str] = []
+    deleted_files: list[str] = []
+    for rel in all_touched:
+        src = w_root / rel
+        dst = t_root / rel
+        if rel in deleted_set and not src.exists():
+            if dst.exists() and dst.is_file():
+                dst.unlink()
+                deleted_files.append(rel)
+        elif src.exists() and src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            synced_files.append(rel)
+
+    return {
+        "ok": True,
+        "synced_files": synced_files,
+        "deleted_files": deleted_files,
+        "same_workspace": False,
+    }
 
 
 def normalize_claim_path(raw: str) -> str:
@@ -539,18 +816,56 @@ def load_checkpoint(
 
 
 class TraceRecorder:
-    """Lightweight OpenTelemetry-compatible span recorder (writes trace.json)."""
+    """Lightweight OpenTelemetry-compatible span recorder with GenAI token/cost telemetry (writes trace.json)."""
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
         self.trace_id = uuid.uuid4().hex
         self.spans: list[dict[str, Any]] = []
         self._active: dict[str, tuple[str, int, dict[str, Any]]] = {}
+        self.total_input_tokens: int = 0
+        self.total_output_tokens: int = 0
+        self.total_estimated_cost_usd: float = 0.0
 
     def start_span(self, name: str, attributes: dict[str, Any] | None = None) -> str:
         span_id = uuid.uuid4().hex[:16]
         self._active[span_id] = (name, time.time_ns(), dict(attributes or {}))
         return span_id
+
+    def record_llm_usage(
+        self,
+        span_id: str,
+        model_tier: str | None,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> dict[str, Any]:
+        in_tok = max(0, int(input_tokens))
+        out_tok = max(0, int(output_tokens))
+        tier = (model_tier or "inherit").strip().lower()
+        cost = estimate_cost_usd(in_tok, out_tok, tier)
+        self.total_input_tokens += in_tok
+        self.total_output_tokens += out_tok
+        self.total_estimated_cost_usd = round(self.total_estimated_cost_usd + cost, 6)
+
+        usage_attrs = {
+            "gen_ai.request.model": tier,
+            "gen_ai.usage.input_tokens": in_tok,
+            "gen_ai.usage.output_tokens": out_tok,
+            "gen_ai.usage.total_tokens": in_tok + out_tok,
+            "gen_ai.usage.estimated_cost_usd": cost,
+        }
+        entry = self._active.get(span_id)
+        if entry:
+            entry[2].update(usage_attrs)
+        return usage_attrs
+
+    def token_usage_summary(self) -> dict[str, Any]:
+        return {
+            "input_tokens": self.total_input_tokens,
+            "output_tokens": self.total_output_tokens,
+            "total_tokens": self.total_input_tokens + self.total_output_tokens,
+            "estimated_cost_usd": round(self.total_estimated_cost_usd, 6),
+        }
 
     def end_span(self, span_id: str, status: str = "OK", attributes: dict[str, Any] | None = None) -> int:
         entry = self._active.pop(span_id, None)
@@ -585,9 +900,10 @@ class TraceRecorder:
         run_dir.mkdir(parents=True, exist_ok=True)
         path = run_dir / "trace.json"
         payload = {
-            "schema": "otel-genai-lite/v1",
+            "schema": "otel-genai-lite/v2",
             "run_id": self.run_id,
             "trace_id": self.trace_id,
+            "usage": self.token_usage_summary(),
             "spans": self.spans,
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -613,11 +929,13 @@ def write_evidence_bundle(run_dir: Path, bundle: dict[str, Any]) -> tuple[Path, 
     json_path = run_dir / "evidence.json"
     json_path.write_text(json.dumps(signed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    usage = signed.get("token_usage") or {}
     md_lines = [
         f"# Orchestrator Evidence Bundle — `{signed.get('run_id', 'unknown')}`",
         "",
         f"- **Status:** `{signed.get('status')}`",
         f"- **Mode:** `{signed.get('mode')}` | **Rounds Used:** `{signed.get('rounds_used')}` | **Duration:** `{signed.get('total_duration_ms')} ms`",
+        f"- **Estimated Tokens:** `{usage.get('total_tokens', 0)}` (in=`{usage.get('input_tokens', 0)}`, out=`{usage.get('output_tokens', 0)}`) | **Est. Cost:** `${usage.get('estimated_cost_usd', 0.0):.4f}`",
         f"- **Base HEAD:** `{signed.get('base_head')}`",
         f"- **Diff SHA-256:** `{signed.get('diff_sha256')}`",
         f"- **Bundle SHA-256:** `{signed['bundle_sha256']}`",
@@ -641,7 +959,7 @@ def write_evidence_bundle(run_dir: Path, bundle: dict[str, Any]) -> tuple[Path, 
     if signed.get("reviewer_blockers"):
         md_lines.extend(["", "## Reviewer Blockers"])
         for b in signed["reviewer_blockers"]:
-            md_lines.append(f"- {b}")
+            md_lines.append(f"- {format_blocker(b)}")
 
     if signed.get("gate_failures"):
         md_lines.extend(["", "## Gate Failures"])
