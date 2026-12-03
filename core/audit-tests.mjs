@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +13,7 @@ import ts from 'typescript';
  * or put raw selectors/XPath in Web specs.
  *
  * Reads optional config from `aqa-harness.config.json` at repository root.
- * Optional CLI: `node scripts/audit-tests.mjs [targetDirOrFile...]`
+ * Optional CLI: `node scripts/audit-tests.mjs [--changed] [targetDirOrFile...]`
  */
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -339,13 +340,53 @@ function auditFile(filePath, violations) {
     visit(sf);
 }
 
-const cliTargets = process.argv.slice(2);
-const scanRoots =
-    cliTargets.length > 0
-        ? cliTargets.map((t) => path.resolve(process.cwd(), t))
-        : DEFAULT_SCAN_ROOTS.map((d) => path.join(root, d));
+function getChangedTsFiles() {
+    try {
+        const status = execFileSync('git', ['status', '--porcelain=v1', '-uall'], {
+            cwd: root,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const out = [];
+        for (const line of status.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            const code = line.slice(0, 2);
+            if (code.includes('D')) continue;
+            let rel = line.slice(3).trim();
+            if (rel.includes(' -> ')) rel = rel.split(' -> ')[1].trim();
+            if (rel.startsWith('"') && rel.endsWith('"')) rel = rel.slice(1, -1);
+            if (!(rel.endsWith('.ts') || rel.endsWith('.mjs'))) continue;
+            if (rel.includes('node_modules/') || rel.includes('dist/') || rel.startsWith('.')) continue;
+            const full = path.join(root, rel);
+            if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+                out.push(full);
+            }
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
 
-const files = scanRoots.flatMap((r) => walkTsFiles(r));
+const rawArgs = process.argv.slice(2);
+const changedOnly = rawArgs.includes('--changed');
+const cliTargets = rawArgs.filter((a) => a !== '--changed');
+
+let files = [];
+if (changedOnly) {
+    files = getChangedTsFiles();
+    if (files.length === 0) {
+        console.log('[audit:tests] OK — 0 changed TS/MJS files to audit.');
+        process.exit(0);
+    }
+} else {
+    const scanRoots =
+        cliTargets.length > 0
+            ? cliTargets.map((t) => path.resolve(process.cwd(), t))
+            : DEFAULT_SCAN_ROOTS.map((d) => path.join(root, d));
+    files = scanRoots.flatMap((r) => walkTsFiles(r));
+}
+
 const violations = [];
 
 for (const file of files) {

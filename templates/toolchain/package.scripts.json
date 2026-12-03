@@ -5,6 +5,7 @@
   "lint": "eslint .",
   "typecheck": "tsc --noEmit",
   "audit:tests": "node scripts/audit-tests.mjs",
+  "audit:changed": "node scripts/audit-tests.mjs --changed",
   "verify": "npm run format:check && npm run lint && npm run typecheck && npm run audit:tests",
   "eval:harness": "node scripts/eval-harness.mjs",
   "memory:brief": "node scripts/orchestrator-memory.mjs --brief",
@@ -12,5 +13,8 @@
   "report:flakes": "node scripts/flake-tracker.mjs report",
   "flakes:record": "node scripts/flake-tracker.mjs record",
   "gc:check": "node scripts/gc-hygiene.mjs",
+  "gc:fix": "node scripts/gc-hygiene.mjs --fix",
+  "knowledge:stats": "node scripts/knowledge-cache.mjs stats",
+  "plan:verify-closure": "node scripts/verify-plan-closure.mjs",
   "run:compact": "node scripts/compact-run.mjs --"
 }

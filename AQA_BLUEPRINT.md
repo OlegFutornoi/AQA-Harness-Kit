@@ -22,6 +22,8 @@ This document defines the canonical structure, quality gates, and conventions th
 ├── AGENTS.md                     # [Core] Agent orchestration, stage routing, task/feat modes
 ├── .agents/
 │   ├── mcp_config.json           # [Recommended] Portable MCP servers (no hardcoded secrets)
+│   ├── hooks.json                # [Core] Runtime PreToolUse & Stop guard hooks
+│   ├── knowledge/                # [Recommended] Auto-updated ui-atlas & api-atlas cache (.gitignored)
 │   ├── rules/
 │   │   ├── aqa-standards.md      # [Core] Architecture, locators, tags, env safety
 │   │   └── coding-guardrails.md  # [Core] Anti-cheat rules enforced by AST auditor & reviewer
@@ -45,8 +47,13 @@ This document defines the canonical structure, quality gates, and conventions th
 │   ├── orchestrator-memory.mjs   # [Recommended] Closed-loop recurring blockers memory
 │   ├── orchestrator-metrics.mjs  # [Recommended] Pass@1 & latency telemetry
 │   ├── flake-tracker.mjs         # [Recommended] Flake rate & quarantine tracking
-│   ├── gc-hygiene.mjs            # [Recommended] Stale plans/caches/orphans scanner
-│   └── compact-run.mjs           # [Recommended] Token-efficient test output wrapper
+│   ├── gc-hygiene.mjs            # [Recommended] Stale plans/caches/orphans scanner (--fix archives >7d)
+│   ├── compact-run.mjs           # [Recommended] Token-efficient test output wrapper
+│   ├── pre-tool-guard.mjs        # [Core] Runtime PreToolUse safety & secret guard
+│   ├── stop-guard.mjs            # [Core] Runtime Stop AST check on changed files
+│   ├── knowledge-cache.mjs       # [Recommended] TTL + SHA-256 ui-atlas / api-atlas cache
+│   ├── route-model.mjs           # [Recommended] 5-axis model router
+│   └── verify-plan-closure.mjs   # [Core] Evidence-based plan closure validator
 ├── shared/
 │   ├── api/                      # Typed HttpClient, AuthManager, API controllers, Zod schemas
 │   ├── web/                      # Reusable browser session helpers

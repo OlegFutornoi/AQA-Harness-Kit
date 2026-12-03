@@ -117,6 +117,9 @@ done < <(find "$KIT_DIR/skills" -type f -print0)
 
 # 4. Templates -> stage directly if missing, or into .agents/.kit-incoming/ if existing
 copy_file "$KIT_DIR/templates/mcp_config.json" ".agents/mcp_config.json"
+if [[ -f "$KIT_DIR/templates/hooks.json" ]]; then
+  copy_file "$KIT_DIR/templates/hooks.json" ".agents/hooks.json"
+fi
 
 while IFS= read -r -d '' file; do
   rel="${file#"$KIT_DIR"/templates/rules/}"

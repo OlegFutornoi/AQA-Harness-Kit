@@ -16,9 +16,11 @@ Invoke via `run_workflow`:
   ScriptPath="<repo-root>/scripts/qa-orchestrator.py"
 """
 
+import asyncio
 import importlib.util
 import json
 import os
+import random
 import shlex
 import subprocess
 import time
@@ -103,11 +105,47 @@ workspace_mode = str(args.get("workspace_mode", "inherit")).strip().lower()
 if workspace_mode not in ("inherit", "share", "branch"):
     raise ValueError(f"Invalid workspace_mode='{workspace_mode}'. Expected inherit, share, or branch.")
 
-# Validate configured model tiers upfront before spawning any agent
-GROUNDING_MODEL = core.resolve_phase_model(CONFIG, ARGS_MODELS, "grounding")
-REVIEWER_MODEL = core.resolve_phase_model(CONFIG, ARGS_MODELS, "reviewer")
-_ = core.resolve_phase_model(CONFIG, ARGS_MODELS, "author", round_num=1)
+# Validate configured model tiers upfront before spawning any agent, with optional 5-axis router
+def _resolve_with_router(phase_key: str, round_num: int = 1) -> tuple[str | None, dict[str, Any] | None]:
+    configured = core.resolve_phase_model(CONFIG, ARGS_MODELS, phase_key, round_num=round_num)
+    if configured is not None:
+        return configured, None
+    router_script = REPO_ROOT / "scripts" / "route-model.mjs"
+    if not router_script.exists():
+        return None, None
+    try:
+        proc = subprocess.run(
+            [
+                "node",
+                str(router_script),
+                f"--task={task[:500]}",
+                f"--phase={phase_key}",
+                f"--mode={mode}",
+                f"--parallel={len(args.get('parallel_tasks') or [])}",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            decision = json.loads(proc.stdout)
+            tier = decision.get("tier")
+            return (tier if tier in ("flash_lite", "flash", "pro") else None), decision
+    except Exception:
+        pass
+    return None, None
+
+
+GROUNDING_MODEL, _grounding_route = _resolve_with_router("grounding")
+REVIEWER_MODEL, _reviewer_route = _resolve_with_router("reviewer")
+_author_r1_model, _author_route = _resolve_with_router("author", round_num=1)
 _ = core.resolve_phase_model(CONFIG, ARGS_MODELS, "author", round_num=2)
+
+GATES_CFG = CONFIG.get("gates", {}) if isinstance(CONFIG.get("gates"), dict) else {}
+PW_GATE_CFG = GATES_CFG.get("playwright", {}) if isinstance(GATES_CFG.get("playwright"), dict) else {}
+PW_REPORT_PATH = REPO_ROOT / str(PW_GATE_CFG.get("reportPath", "test-results/report.json"))
+PW_WORKERS = int(PW_GATE_CFG.get("workers", 4))
 
 parallel_tasks = args.get("parallel_tasks") or []
 if not isinstance(parallel_tasks, list):
@@ -125,7 +163,7 @@ auto_rollback = bool(args.get("auto_rollback", False))
 resume_run_id_raw = str(args.get("resume_run_id", "")).strip()
 resume_run_id = core.validate_run_id(resume_run_id_raw) if resume_run_id_raw else ""
 run_affected_tests = bool(args.get("run_affected_tests", mode == "full" and bool(COMMANDS_CFG.get("affectedSelector"))))
-repeat_each = max(1, min(5, int(args.get("repeat_each", 2 if mode == "full" else 1))))
+repeat_each = max(1, min(5, int(args.get("repeat_each", PW_GATE_CFG.get("repeatEach", 3 if mode == "full" else 1)))))
 run_mutation_check = bool(args.get("run_mutation_check", bool(COMMANDS_CFG.get("mutationCheck"))))
 strict_diff = bool(args.get("strict_diff", False))
 refresh_openapi = bool(args.get("refresh_openapi", mode == "full"))
@@ -173,6 +211,12 @@ state: dict[str, Any] = resumed_state or {
     "reviewer_blockers": [],
     "affected_tests_executed": [],
     "affected_tests_skipped": [],
+    "playwright_summary": {"passed": 0, "failed": 0, "flaky": 0, "skipped": 0, "applicable": False},
+    "reviewer_degraded": False,
+    "model_failovers": [],
+    "routing_decisions": {
+        k: v for k, v in [("grounding", _grounding_route), ("author", _author_route), ("reviewer", _reviewer_route)] if v
+    },
     "mutation_status": "NOT_RUN",
     "status": "RUNNING",
 }
@@ -228,6 +272,61 @@ REVIEW_SCHEMA = {
     },
     "required": ["verdict", "blockers", "notes"],
 }
+
+
+async def invoke_agent_with_failover(
+    *,
+    phase_label: str,
+    prompt: str,
+    schema: dict[str, Any] | None = None,
+    role: str | None = None,
+    type_name: str = "self",
+    workspace: str = "inherit",
+    preferred_model: str | None = None,
+) -> tuple[Any, str | None]:
+    """Invoke `agent()` with short exponential backoff + jitter, falling back across model tiers on 429/quota."""
+    chain = core.build_model_fallback_chain(preferred_model)
+    last_exc: Exception | None = None
+
+    for idx, candidate in enumerate(chain):
+        for attempt in range(2):
+            try:
+                res = await agent(
+                    prompt=prompt,
+                    schema=schema,
+                    role=role,
+                    type_name=type_name,
+                    workspace=workspace,
+                    model=candidate,
+                )
+                if idx > 0:
+                    state["model_failovers"].append(
+                        {"phase": phase_label, "from": preferred_model or "inherit", "to": candidate or "inherit"}
+                    )
+                    if phase_label == "reviewer" and preferred_model == "pro" and candidate in ("flash", "flash_lite"):
+                        state["reviewer_degraded"] = True
+                    log(f"[Quota Failover] {phase_label}: switched {preferred_model or 'inherit'} -> {candidate or 'inherit'}")
+                return res, candidate
+            except Exception as exc:
+                last_exc = exc
+                if not core.is_quota_error(exc):
+                    raise
+                if attempt == 0:
+                    await asyncio.sleep(1.5 + random.uniform(0.0, 1.0))
+                    continue
+                log(f"[Quota Failover] {phase_label} hit quota on {candidate or 'inherit'}: {exc}")
+                break
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"Agent invocation failed for {phase_label}")
+
+
+def invalidate_ui_knowledge_if_selector_error(output_text: str) -> None:
+    cache_script = REPO_ROOT / "scripts" / "knowledge-cache.mjs"
+    if cache_script.exists() and core.is_selector_failure(output_text):
+        run_argv(["node", "scripts/knowledge-cache.mjs", "invalidate", "--atlas=ui"], timeout=15)
+        log("[Knowledge Cache] Invalidated ui-atlas due to Playwright selector failure.")
 
 
 def run_shell(cmd: str, timeout: int = 300, use_sandbox: bool = False) -> tuple[int, str]:
@@ -335,6 +434,12 @@ def finalize_run(
         "changed_files_count": len(diff_pkg["changed_files"]),
         "affected_tests_executed": state["affected_tests_executed"],
         "affected_tests_skipped": state["affected_tests_skipped"],
+        "playwright": state.get("playwright_summary", {"passed": 0, "failed": 0, "flaky": 0, "skipped": 0, "applicable": False}),
+        "gates": "PASS" if not state["gate_failures"] else "FAIL",
+        "review": "PASS" if status == "PASSED" and not state["reviewer_blockers"] else ("SKIPPED" if skip_review else "FAIL"),
+        "reviewer_degraded": state.get("reviewer_degraded", False),
+        "model_failovers": state.get("model_failovers", []),
+        "routing_decisions": state.get("routing_decisions", {}),
         "mutation_status": state["mutation_status"],
         "gate_failures": state["gate_failures"],
         "reviewer_blockers": state["reviewer_blockers"],
@@ -440,15 +545,16 @@ elif not skip_grounding:
         f"Task:\n{task}"
     )
 
-    grounding = await agent(
+    grounding, _g_used = await invoke_agent_with_failover(
+        phase_label="grounding",
         prompt=p0_prompt,
         schema=GROUNDING_SCHEMA,
         role="Grounding & Hypothesis Critic",
         type_name="self",
-        model=GROUNDING_MODEL,
+        preferred_model=GROUNDING_MODEL,
     )
     p0_in, p0_out, p0_src = core.extract_token_usage(grounding, p0_prompt)
-    tracer.record_llm_usage(sp0b, GROUNDING_MODEL, p0_in, p0_out, source=p0_src)
+    tracer.record_llm_usage(sp0b, _g_used, p0_in, p0_out, source=p0_src)
 
     after_p0 = core.compute_workspace_digest(REPO_ROOT)
     ro_ok, ro_msg = core.verify_readonly_unchanged(before_p0, after_p0, "Phase 0B Grounding")
@@ -531,7 +637,9 @@ for round_num in range(start_round, max_rounds + 1):
 
     # ── Phase 1: Author (Single or Parallel Fan-Out with Context Rotation) ───
     phase(f"Round {round_num}/{max_rounds} — Author")
-    author_model = core.resolve_phase_model(CONFIG, ARGS_MODELS, "author", round_num=round_num)
+    author_model, _ = _resolve_with_router("author", round_num=round_num)
+    if author_model is None and round_num >= 2:
+        author_model = core.resolve_phase_model(CONFIG, ARGS_MODELS, "author", round_num=round_num)
     sp_author = tracer.start_span(
         f"Round {round_num}/{max_rounds} — Author",
         {"round": round_num, "parallel": len(parallel_tasks), "model": author_model or "inherit"},
@@ -554,14 +662,16 @@ for round_num in range(start_round, max_rounds + 1):
                 f"Subtask:\n{item['subtask']}\n\n{grounded_context}"
             )
             worker_prompts[w_name] = w_prompt
-            return await agent(
+            res, _ = await invoke_agent_with_failover(
+                phase_label=f"author_{w_name}",
                 prompt=w_prompt,
                 schema=AUTHOR_SCHEMA,
                 role=f"Author [{w_name}]",
                 type_name=w_author,
                 workspace=workspace_mode,
-                model=author_model,
+                preferred_model=author_model,
             )
+            return res
 
         before_par_digest = core.compute_workspace_digest(REPO_ROOT)
         worker_results = await parallel(parallel_tasks, _run_parallel_worker)
@@ -645,13 +755,14 @@ for round_num in range(start_round, max_rounds + 1):
             author_out = await persistent_author(turn_prompt, AUTHOR_SCHEMA)
         else:
             full_prompt_for_est = f"{AUTHOR_SYSTEM_INSTRUCTIONS}\n\n{turn_prompt}"
-            author_out = await agent(
+            author_out, author_model = await invoke_agent_with_failover(
+                phase_label="author",
                 prompt=full_prompt_for_est,
                 schema=AUTHOR_SCHEMA,
                 role=f"Author ({author_type}) R{round_num}",
                 type_name=author_type,
                 workspace=workspace_mode,
-                model=author_model,
+                preferred_model=author_model,
             )
 
         a_in, a_out, a_src = core.extract_token_usage(author_out, full_prompt_for_est)
@@ -757,14 +868,36 @@ for round_num in range(start_round, max_rounds + 1):
                     if item.get("group") == "infra":
                         continue
                     test_cmd = item["cmd"]
+                    is_pw_group = item.get("group") in ("web", "api", "e2e", "playwright")
+                    if is_pw_group:
+                        if PW_REPORT_PATH.exists():
+                            PW_REPORT_PATH.unlink()
+                        if "--reporter=" not in test_cmd and "PW_JSON_REPORT=" not in test_cmd:
+                            test_cmd = f"PW_JSON_REPORT=1 {test_cmd} --repeat-each={repeat_each} --workers={PW_WORKERS} --reporter=json"
                     log(f"Running affected {item['group']} specs ({len(item['specs'])}): {test_cmd}")
                     rc_t, out_t = run_shell(test_cmd, timeout=300)
                     state["affected_tests_executed"].extend(item.get("specs", []))
                     if (REPO_ROOT / "scripts" / "flake-tracker.mjs").exists() and item.get("group") not in ("mobile", "e2e"):
                         run_argv(["node", "scripts/flake-tracker.mjs", "record"], timeout=30)
+
+                    if is_pw_group and PW_REPORT_PATH.exists():
+                        pw_summary = core.parse_playwright_json_report(PW_REPORT_PATH, max_error_chars=2048)
+                        pw_summary["applicable"] = True
+                        state["playwright_summary"] = pw_summary
+                        if not pw_summary["gate_pass"]:
+                            rc = 1
+                            tail = pw_summary["error_tail"] or out_t[-2048:]
+                            gate_output = (
+                                f"PLAYWRIGHT JSON GATE FAILED (passed={pw_summary['passed']}, "
+                                f"failed={pw_summary['failed']}, flaky={pw_summary['flaky']}):\n{tail}"
+                            )
+                            invalidate_ui_knowledge_if_selector_error(gate_output)
+                            break
+
                     if rc_t != 0:
                         rc = rc_t
-                        gate_output = f"AFFECTED {item['group'].upper()} SPEC RUN FAILED (exit={rc_t}):\n{out_t}"
+                        gate_output = f"AFFECTED {item['group'].upper()} SPEC RUN FAILED (exit={rc_t}):\n{out_t[-2048:]}"
+                        invalidate_ui_knowledge_if_selector_error(gate_output)
                         break
             except json.JSONDecodeError as exc:
                 rc = 1
@@ -857,15 +990,16 @@ for round_num in range(start_round, max_rounds + 1):
         f"{core.wrap_untrusted('workspace_diff', diff_pkg['payload'])}"
     )
 
-    review = await agent(
+    review, _rev_used = await invoke_agent_with_failover(
+        phase_label="reviewer",
         prompt=rev_prompt,
         schema=REVIEW_SCHEMA,
         role=f"Adversarial Reviewer (R{round_num})",
         type_name="qa-reviewer",
-        model=REVIEWER_MODEL,
+        preferred_model=REVIEWER_MODEL,
     )
     rev_in, rev_out, rev_src = core.extract_token_usage(review, rev_prompt)
-    tracer.record_llm_usage(sp_rev, REVIEWER_MODEL, rev_in, rev_out, source=rev_src)
+    tracer.record_llm_usage(sp_rev, _rev_used, rev_in, rev_out, source=rev_src)
 
     after_rev = core.compute_workspace_digest(REPO_ROOT)
     ro_ok, ro_msg = core.verify_readonly_unchanged(before_rev, after_rev, f"Phase 3 Reviewer R{round_num}")

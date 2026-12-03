@@ -9,7 +9,7 @@
  * and missing README files in feature spec folders.
  *
  * Usage:
- *   node scripts/gc-hygiene.mjs [--json] [--strict] [--stale-plan-days=14] [--openapi-max-hours=72]
+ *   node scripts/gc-hygiene.mjs [--json] [--strict] [--fix] [--archive-days=7] [--stale-plan-days=14] [--openapi-max-hours=72]
  */
 
 import { execFileSync } from 'node:child_process';
@@ -22,6 +22,8 @@ const argv = process.argv.slice(2);
 
 let outputJson = false;
 let strictMode = false;
+let fixMode = false;
+let archiveDays = 7;
 let stalePlanDays = 14;
 let openapiMaxHours = 72;
 
@@ -30,11 +32,15 @@ for (const arg of argv) {
         outputJson = true;
     } else if (arg === '--strict') {
         strictMode = true;
+    } else if (arg === '--fix') {
+        fixMode = true;
     } else if (arg === '--help' || arg === '-h') {
         console.log(
-            'Usage: node scripts/gc-hygiene.mjs [--json] [--strict] [--stale-plan-days=14] [--openapi-max-hours=72]'
+            'Usage: node scripts/gc-hygiene.mjs [--json] [--strict] [--fix] [--archive-days=7] [--stale-plan-days=14] [--openapi-max-hours=72]'
         );
         process.exit(0);
+    } else if (arg.startsWith('--archive-days=')) {
+        archiveDays = Number.parseInt(arg.slice('--archive-days='.length), 10) || 7;
     } else if (arg.startsWith('--stale-plan-days=')) {
         stalePlanDays = Number.parseInt(arg.slice('--stale-plan-days='.length), 10) || 14;
     } else if (arg.startsWith('--openapi-max-hours=')) {
@@ -92,7 +98,20 @@ if (fs.existsSync(activePlansDir)) {
         const open = (text.match(/^\s*-\s*\[\s\]\s+/gm) || []).length;
 
         if (done > 0 && open === 0) {
-            addFinding('warn', 'completed-plan', rel, `All ${done} checkboxes are [x] — move to plans/done/.`);
+            if (fixMode && ageDays > archiveDays) {
+                const doneDir = path.join(repoRoot, 'plans/done');
+                fs.mkdirSync(doneDir, { recursive: true });
+                const destPath = path.join(doneDir, entry);
+                fs.renameSync(fullPath, destPath);
+                addFinding(
+                    'warn',
+                    'archived-plan',
+                    rel,
+                    `Auto-archived completed plan (${ageDays.toFixed(1)}d > ${archiveDays}d) to plans/done/${entry}.`
+                );
+            } else {
+                addFinding('warn', 'completed-plan', rel, `All ${done} checkboxes are [x] — move to plans/done/.`);
+            }
         } else if (ageDays > stalePlanDays) {
             addFinding(
                 'warn',

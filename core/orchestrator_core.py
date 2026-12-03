@@ -372,6 +372,126 @@ def resolve_phase_model(
     return raw_val
 
 
+_QUOTA_ERROR_RE = re.compile(
+    r"(?:429|RESOURCE_EXHAUSTED|quota\s*exceeded|rate\s*limit|too\s*many\s*requests)",
+    re.IGNORECASE,
+)
+
+
+def is_quota_error(exc: BaseException | str) -> bool:
+    """Return True when an exception or error string indicates an LLM quota / 429 exhaustion."""
+    return bool(_QUOTA_ERROR_RE.search(str(exc or "")))
+
+
+def build_model_fallback_chain(preferred_model: str | None) -> list[str | None]:
+    """Build deduplicated failover chain: preferred -> inherit (None) -> pro -> flash."""
+    candidates: list[str | None] = [preferred_model, None, "pro", "flash"]
+    chain: list[str | None] = []
+    for c in candidates:
+        if c not in chain:
+            chain.append(c)
+    return chain
+
+
+def is_selector_failure(output_text: str) -> bool:
+    """Detect Playwright locator/selector failures (distinct from 5xx/network errors) for cache invalidation."""
+    text = output_text or ""
+    return bool(
+        re.search(
+            r"(?:TimeoutError:\s*locator\.|waiting\s+for\s+locator|strict\s+mode\s+violation|locator\.(?:click|fill|waitFor))",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def parse_playwright_json_report(report_path: Path, max_error_chars: int = 2048) -> dict[str, Any]:
+    """
+    Parse a Playwright JSON report strictly:
+    gate_pass is True ONLY when failed == 0 and flaky == 0 and passed > 0.
+    Returns summary dict with counts and a <= max_error_chars truncated error tail.
+    """
+    if not report_path.exists():
+        return {
+            "exists": False,
+            "passed": 0,
+            "failed": 0,
+            "flaky": 0,
+            "skipped": 0,
+            "gate_pass": False,
+            "error_tail": f"Playwright JSON report not found at {report_path}",
+        }
+
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "exists": True,
+            "passed": 0,
+            "failed": 1,
+            "flaky": 0,
+            "skipped": 0,
+            "gate_pass": False,
+            "error_tail": f"Malformed Playwright JSON report ({report_path}): {exc}"[:max_error_chars],
+        }
+
+    passed = 0
+    failed = 0
+    flaky = 0
+    skipped = 0
+    error_snippets: list[str] = []
+
+    def _walk(suite: dict[str, Any]) -> None:
+        nonlocal passed, failed, flaky, skipped
+        for spec in suite.get("specs") or []:
+            title = str(spec.get("title") or "(unnamed spec)")
+            for t in spec.get("tests") or []:
+                results = t.get("results") or []
+                if not results:
+                    continue
+                statuses = [str(r.get("status") or "") for r in results]
+                if all(s == "skipped" for s in statuses):
+                    skipped += 1
+                    continue
+                any_pass = any(s == "passed" for s in statuses)
+                any_fail = any(s in ("failed", "timedOut", "interrupted") for s in statuses)
+                if any_pass and any_fail:
+                    flaky += 1
+                    for r in results:
+                        err = r.get("error") or {}
+                        msg = str(err.get("message") or err.get("value") or "").strip()
+                        if msg:
+                            error_snippets.append(f"[FLAKY] {title}: {msg}")
+                elif any_pass:
+                    passed += 1
+                else:
+                    failed += 1
+                    for r in results:
+                        err = r.get("error") or {}
+                        msg = str(err.get("message") or err.get("value") or "").strip()
+                        if msg:
+                            error_snippets.append(f"[FAILED] {title}: {msg}")
+        for child in suite.get("suites") or []:
+            _walk(child)
+
+    for top_suite in data.get("suites") or []:
+        _walk(top_suite)
+
+    combined_err = "\n---\n".join(error_snippets)
+    if len(combined_err) > max_error_chars:
+        combined_err = "...[truncated]...\n" + combined_err[-max_error_chars:]
+
+    return {
+        "exists": True,
+        "passed": passed,
+        "failed": failed,
+        "flaky": flaky,
+        "skipped": skipped,
+        "gate_pass": failed == 0 and flaky == 0 and passed > 0,
+        "error_tail": combined_err,
+    }
+
+
 def estimate_tokens(text: str) -> int:
     """Fast deterministic token estimator (~4 chars/token) for offline budgeting & telemetry."""
     if not text:

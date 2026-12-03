@@ -81,5 +81,29 @@
     "productTags": ["@api", "@web"],
     "suiteTags": ["@smoke", "@regression"],
     "safetyTags": ["@prod_safe", "@mutating"]
+  },
+  "hooks": {
+    "maxReadBytes": 81920,
+    "maxReadLines": 300,
+    "protectedPaths": ["tests", "shared", ".agents", ".git"],
+    "stopGuardTimeoutMs": 5000,
+    "stopGuardMaxRetries": 2
+  },
+  "knowledge": {
+    "cacheDir": ".agents/knowledge",
+    "ttlHours": 24,
+    "uiSources": ["shared/web/pages", "tests/web/pages", "tests/mobile/screens"],
+    "apiSources": ["shared/api"]
+  },
+  "routing": {
+    "enabled": true,
+    "defaultTier": "inherit"
+  },
+  "gates": {
+    "playwright": {
+      "repeatEach": 3,
+      "workers": 4,
+      "reportPath": "test-results/report.json"
+    }
   }
 }
