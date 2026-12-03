@@ -53,7 +53,9 @@ This document defines the canonical structure, quality gates, and conventions th
 │   ├── stop-guard.mjs            # [Core] Runtime Stop AST check on changed files
 │   ├── knowledge-cache.mjs       # [Recommended] TTL + SHA-256 ui-atlas / api-atlas cache
 │   ├── route-model.mjs           # [Recommended] 5-axis model router
-│   └── verify-plan-closure.mjs   # [Core] Evidence-based plan closure validator
+│   ├── verify-plan-closure.mjs   # [Core] Evidence-based plan closure validator
+│   ├── harness-doctor.mjs        # [Core] Strict config schema & environment doctor
+│   └── security-policy.json      # [Core] Single Source of Truth security patterns
 ├── shared/
 │   ├── api/                      # Typed HttpClient, AuthManager, API controllers, Zod schemas
 │   ├── web/                      # Reusable browser session helpers

@@ -16,5 +16,6 @@
   "gc:fix": "node scripts/gc-hygiene.mjs --fix",
   "knowledge:stats": "node scripts/knowledge-cache.mjs stats",
   "plan:verify-closure": "node scripts/verify-plan-closure.mjs",
+  "harness:doctor": "node scripts/harness-doctor.mjs",
   "run:compact": "node scripts/compact-run.mjs --"
 }

@@ -904,15 +904,32 @@ for round_num in range(start_round, max_rounds + 1):
                 gate_output = f"AFFECTED TEST SELECTOR JSON PARSE ERROR: {exc}\nstdout={sel_out[:500]}"
 
     if rc != 0:
-        tracer.end_span(sp_gate, "ERROR", {"exit_code": rc})
+        failure_class = core.classify_gate_failure(gate_output)
+        tracer.end_span(sp_gate, "ERROR", {"exit_code": rc, "failure_category": failure_class["category"]})
         sig = core.normalize_failure_signature("CODE_GATE", gate_output)
         state["failure_hashes"].append(sig)
         last_line = gate_output.strip().splitlines()[-1] if gate_output.strip() else "unknown"
-        state["gate_failures"].append(f"R{round_num} exit={rc} sig={sig}: {last_line}")
+        state["gate_failures"].append(f"R{round_num} [{failure_class['category']}] exit={rc} sig={sig}: {last_line}")
         state["last_completed_round"] = round_num
-        feedback = f"DETERMINISTIC CODE GATE FAILED (exit={rc}, sig={sig}):\n{gate_output}"
+        feedback = f"DETERMINISTIC CODE GATE FAILED [{failure_class['category']}] (exit={rc}, sig={sig}):\n{gate_output}"
         state["last_feedback"] = feedback[-4000:]
         core.save_checkpoint(run_dir, state)
+
+        if failure_class["should_stop_immediately"]:
+            log(f"STOPPING IMMEDIATELY [{failure_class['category']}]: {failure_class['reason']}")
+            final_bundle = finalize_run(
+                failure_class["category"],
+                round_num,
+                openapi_status,
+                author_summary=last_author_summary,
+                last_feedback=f"{failure_class['reason']}\n\n{gate_output}",
+            )
+            if persistent_author is not None:
+                del persistent_author
+            raise RuntimeError(
+                f"Pipeline stopped ({failure_class['category']}): {failure_class['reason']} "
+                f"Evidence: {final_bundle['evidence_md']}"
+            )
 
         if core.should_trip_circuit_breaker(state["failure_hashes"], threshold=2):
             log(f"TWO-STRIKE CIRCUIT BREAKER TRIPPED: identical failure signature ({sig}) repeated twice.")

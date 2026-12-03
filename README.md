@@ -63,7 +63,8 @@ Uses the TypeScript Compiler API to mechanically block common AI & human QA anti
 - `scripts/orchestrator-metrics.mjs` — Pass@1 rate, round counts, and phase latency telemetry.
 - `scripts/flake-tracker.mjs` — rolling flake-rate and quarantine tracker.
 - `scripts/gc-hygiene.mjs` — scans for stale plans, stale OpenAPI caches, and orphan temp folders (`--fix` auto-archives completed plans older than 7 days).
-- `scripts/eval-harness.mjs` — offline adversarial benchmark verifying the harness itself works (`23/23` checks).
+- `scripts/eval-harness.mjs` — offline adversarial benchmark verifying the harness itself works (`26/26` checks, incl. installer E2E).
+- `scripts/harness-doctor.mjs` — strict config schema validator (catches key typos/bad enums) & environment doctor.
 - `scripts/compact-run.mjs` — token-efficient wrapper for noisy test runners.
 
 ### 5. Ready-to-Use Toolchain, Pre-Commit, CI & MCP
@@ -96,7 +97,7 @@ Open your AI agent and paste the matching prompt from [`BOOTSTRAP_PROMPT.md`](BO
 ```bash
 node scripts/eval-harness.mjs
 ```
-Expected output: `23/23 passed`. You are ready to run the orchestrator — no extra setup required.
+Expected output: `26/26 passed` (or `25/25` inside target repos without `install.sh`). You are ready to run the orchestrator — no extra setup required.
 
 ### Updating Only the Core Engine Later
 ```bash
@@ -203,6 +204,7 @@ Then set `"sandbox": { "mode": "docker", "dockerImage": "aqa-gate-sandbox:local"
 | `npm run gc:fix` | Hygiene check + auto-archive completed plans older than 7 days |
 | `npm run knowledge:stats` | Show `ui-atlas` and `api-atlas` cache freshness statistics |
 | `npm run plan:verify-closure` | Verify staged closed plans have valid `evidence.json` |
+| `npm run harness:doctor` | Validate `aqa-harness.config.json` schema & runtime environment |
 | `npm run run:compact -- <cmd>` | Token-efficient wrapper for verbose test output |
 
 ---
@@ -214,7 +216,7 @@ Then set `"sandbox": { "mode": "docker", "dockerImage": "aqa-gate-sandbox:local"
 - **5-Axis Model Router & Quota Failover:** Added `core/route-model.mjs` and automatic `429 / RESOURCE_EXHAUSTED` fallback (`preferred -> inherit -> pro -> flash` with backoff/jitter) in `qa-orchestrator.py`.
 - **Strict Playwright JSON Concurrency Gate:** Updated `qa-orchestrator.py` and `orchestrator_core.py` to parse Playwright JSON reports strictly (`failed == 0 && flaky == 0 && passed > 0`) and include `playwright`, `gates`, and `review` fields in `evidence.json`.
 - **Evidence-Based Plan Closure & GC Auto-Archive:** Added `core/verify-plan-closure.mjs`, integrated it into `templates/toolchain/pre-commit`, and added `--fix` to `core/gc-hygiene.mjs` to archive completed plans older than 7 days.
-- **Expanded Offline Eval Suite:** Extended `core/eval-harness.mjs` from 16 to **23** deterministic checks covering all new guards, router, cache, failover, JSON gate, and plan closure validator.
+- **Expanded Offline Eval Suite & Kit Self-CI:** Extended `core/eval-harness.mjs` to **26** deterministic checks (including `install.sh` greenfield/brownfield E2E), added `.github/workflows/kit-ci.yml`, shared `core/security-policy.json`, `core/harness-doctor.mjs`, TypeScript AST parsing in `core/knowledge-cache.mjs`, and `INFRA_ENV_ERROR` / `PRODUCT_BUG_SUSPECTED` failure classification in `qa-orchestrator.py`.
 
 ---
 

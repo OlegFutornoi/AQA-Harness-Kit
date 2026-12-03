@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "description": "Single Source of Truth security policy shared by orchestrator_core.py and pre-tool-guard.mjs",
+  "secretPatterns": [
+    { "name": "GitHub PAT", "pattern": "ghp_[A-Za-z0-9]{20,}" },
+    { "name": "OpenAI/Anthropic Key", "pattern": "sk-[A-Za-z0-9]{20,}" },
+    { "name": "Google API Key", "pattern": "AIza[0-9A-Za-z_-]{30,}" },
+    { "name": "AWS Access Key", "pattern": "AKIA[0-9A-Z]{16}" },
+    { "name": "Slack Token", "pattern": "xox[baprs]-[0-9A-Za-z-]{10,}" },
+    { "name": "Private Key Block", "pattern": "-----BEGIN (?:RSA|EC|OPENSSH|PGP) PRIVATE KEY-----" },
+    { "name": "Bearer Token", "pattern": "Bearer\\s+[A-Za-z0-9._-]{30,}" }
+  ],
+  "dangerousCommandPatterns": [
+    { "code": "PROD_ENV_ASSIGNMENT", "pattern": "\\bTEST_ENV\\s*=\\s*['\"]?pro['\"]*d\\b", "category": "prod" },
+    { "code": "PROD_CLI_FLAG", "pattern": "--env(?:=|\\s+)['\"]?pro['\"]*d\\b", "category": "prod" },
+    { "code": "ALLOW_PROD_MUTATIONS_FLAG", "pattern": "--allow-prod-mutations\\b", "category": "prod_mutation" },
+    { "code": "ALLOW_PROD_MUTATIONS_ENV", "pattern": "\\bALLOW_PROD_MUTATIONS\\s*=", "category": "prod_mutation" },
+    { "code": "PROD_NPM_SCRIPT", "pattern": "\\bnpm\\s+run\\s+test:prod\\b", "category": "prod" },
+    { "code": "GIT_PUSH", "pattern": "\\bgit\\s+push\\b", "category": "git_remote" },
+    { "code": "GIT_RESET_HARD", "pattern": "\\bgit\\s+reset\\s+--hard\\b", "category": "destructive" },
+    { "code": "GIT_CLEAN_FORCE", "pattern": "\\bgit\\s+clean\\s+-[a-zA-Z]*f", "category": "destructive" },
+    { "code": "DESTRUCTIVE_RM_ROOT", "pattern": "\\brm\\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\\s+/(?:\\s|$)", "category": "destructive" },
+    { "code": "PIPE_TO_SHELL", "pattern": "\\b(?:curl|wget|base64)\\b[^|]*\\|\\s*(?:ba)?sh\\b", "category": "rce" },
+    { "code": "SHELL_EVAL", "pattern": "(?:^|[;&|]\\s*)eval\\s+", "category": "rce" },
+    { "code": "CMD_SUBSTITUTION", "pattern": "\\$\\(|`", "category": "rce" }
+  ]
+}

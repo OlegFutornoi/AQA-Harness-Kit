@@ -33,7 +33,7 @@ DEFAULT_GENERATED_DIFF_PREFIXES = (
     "yarn.lock",
 )
 
-DANGEROUS_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+_FALLBACK_DANGEROUS_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PROD_ENV_ASSIGNMENT", re.compile(r"\bTEST_ENV\s*=\s*['\"]?pro['\"]*d\b", re.IGNORECASE)),
     ("PROD_CLI_FLAG", re.compile(r"--env(?:=|\s+)['\"]?pro['\"]*d\b", re.IGNORECASE)),
     ("ALLOW_PROD_MUTATIONS_FLAG", re.compile(r"--allow-prod-mutations\b", re.IGNORECASE)),
@@ -47,6 +47,22 @@ DANGEROUS_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("SHELL_EVAL", re.compile(r"(?:^|[;&|]\s*)eval\s+", re.IGNORECASE)),
     ("CMD_SUBSTITUTION", re.compile(r"\$\(|`")),
 )
+
+
+def _load_dangerous_cmd_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    policy_path = Path(__file__).resolve().parent / "security-policy.json"
+    if policy_path.exists():
+        try:
+            raw = json.loads(policy_path.read_text(encoding="utf-8"))
+            items = raw.get("dangerousCommandPatterns")
+            if isinstance(items, list) and items:
+                return tuple((str(i["code"]), re.compile(str(i["pattern"]), re.IGNORECASE)) for i in items)
+        except (OSError, json.JSONDecodeError, KeyError, re.error):
+            pass
+    return _FALLBACK_DANGEROUS_CMD_PATTERNS
+
+
+DANGEROUS_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _load_dangerous_cmd_patterns()
 
 DEFAULT_VALID_AUTHORS = {"api-web-qa", "mobile-qa", "self"}
 SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -403,6 +419,51 @@ def is_selector_failure(output_text: str) -> bool:
             re.IGNORECASE,
         )
     )
+
+
+_INFRA_ENV_ERROR_RE = re.compile(
+    r"(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|"
+    r"socket\s+hang\s+up|502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout|"
+    r"status(?:Code)?[:=\s]+(?:502|503|504)\b)",
+    re.IGNORECASE,
+)
+
+_PRODUCT_BUG_500_RE = re.compile(
+    r"(?:500\s+Internal\s+Server\s+Error|HTTP\s+500\b|Received:\s*500\b|status(?:Code)?[:=\s]+500\b)",
+    re.IGNORECASE,
+)
+
+
+def classify_gate_failure(output_text: str) -> dict[str, Any]:
+    """
+    Classify a Phase 2 test/gate failure so the orchestrator never asks an Author
+    to weaken tests when the target environment is down or returning backend 500s.
+    Returns `{category, should_stop_immediately, reason}`.
+    """
+    text = output_text or ""
+    if _INFRA_ENV_ERROR_RE.search(text):
+        return {
+            "category": "INFRA_ENV_ERROR",
+            "should_stop_immediately": True,
+            "reason": "Target environment unreachable or returning 502/503/504 — stopping instead of mutating tests.",
+        }
+    if _PRODUCT_BUG_500_RE.search(text):
+        return {
+            "category": "PRODUCT_BUG_SUSPECTED",
+            "should_stop_immediately": True,
+            "reason": "Backend returned HTTP 500 Internal Server Error — report as suspected product bug instead of weakening assertions.",
+        }
+    if is_selector_failure(text):
+        return {
+            "category": "SELECTOR_DRIFT",
+            "should_stop_immediately": False,
+            "reason": "Playwright locator/selector mismatch detected.",
+        }
+    return {
+        "category": "TEST_DEFECT",
+        "should_stop_immediately": False,
+        "reason": "Deterministic code/test gate failure eligible for Author fix round.",
+    }
 
 
 def parse_playwright_json_report(report_path: Path, max_error_chars: int = 2048) -> dict[str, Any]:

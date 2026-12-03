@@ -1,0 +1,44 @@
+name: AQA Harness Kit Self-CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify-kit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout kit
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install TypeScript for real AST evals
+        run: npm install --no-save typescript
+
+      - name: Verify Python core & orchestrator syntax
+        run: |
+          python3 -m py_compile core/orchestrator_core.py
+          python3 -c '
+          import ast, pathlib, textwrap
+          src = pathlib.Path("core/qa-orchestrator.py").read_text(encoding="utf-8")
+          ast.parse("async def __wf__():\n" + textwrap.indent(src, "    "), filename="core/qa-orchestrator.py")
+          print("PYTHON_AST_OK")
+          '
+
+      - name: Validate example config via Harness Doctor
+        run: node core/harness-doctor.mjs --config aqa-harness.config.example.json
+
+      - name: Run full offline adversarial eval benchmark (incl. AST & installer E2E)
+        run: node core/eval-harness.mjs

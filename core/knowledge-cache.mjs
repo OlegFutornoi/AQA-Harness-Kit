@@ -18,6 +18,14 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
+let ts = null;
+try {
+    const mod = await import('typescript');
+    ts = mod.default || mod;
+} catch {
+    ts = null;
+}
+
 const DEFAULT_TTL_HOURS = 24;
 const DEFAULT_CACHE_DIR = '.agents/knowledge';
 const DEFAULT_UI_SOURCES = ['shared/web/pages', 'tests/web/pages', 'tests/mobile/screens'];
@@ -65,7 +73,59 @@ function walkFiles(dir, exts, out = []) {
     return out;
 }
 
-function extractUiSymbols(content) {
+function extractUiSymbolsAst(content, filePath) {
+    const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true);
+    const classes = [];
+    const methods = [];
+    const locators = [];
+
+    const lineOf = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+
+    const visit = (node) => {
+        if (ts.isClassDeclaration(node) && node.name) {
+            classes.push({ name: node.name.text, line: lineOf(node) });
+        } else if (ts.isMethodDeclaration(node) && node.name) {
+            const name = node.name.getText(sf);
+            const params = node.parameters.map((p) => p.getText(sf)).join(', ');
+            const returnType = node.type ? node.type.getText(sf) : '';
+            methods.push({ name, params, returnType, line: lineOf(node) });
+        } else if (ts.isPropertyDeclaration(node) && node.initializer) {
+            const initText = node.initializer.getText(sf);
+            const m = initText.match(/(?:this\.page|page)\.(getBy[A-Za-z]+|locator)\(([^)]+)\)/);
+            if (m) {
+                locators.push({
+                    name: node.name.getText(sf),
+                    kind: m[1],
+                    selector: m[2].trim().slice(0, 120),
+                    line: lineOf(node),
+                });
+            }
+        } else if (ts.isGetAccessorDeclaration(node) && node.body) {
+            const bodyText = node.body.getText(sf);
+            const m = bodyText.match(/(?:this\.page|page)\.(getBy[A-Za-z]+|locator)\(([^)]+)\)/);
+            if (m) {
+                locators.push({
+                    name: node.name.getText(sf),
+                    kind: m[1],
+                    selector: m[2].trim().slice(0, 120),
+                    line: lineOf(node),
+                });
+            }
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return { parser: 'ts-ast', classes, methods, locators };
+}
+
+function extractUiSymbols(content, filePath = 'file.ts') {
+    if (ts) {
+        try {
+            return extractUiSymbolsAst(content, filePath);
+        } catch {
+            // fallback to regex
+        }
+    }
     const lines = content.split(/\r?\n/);
     const classes = [];
     const methods = [];
@@ -105,7 +165,48 @@ function extractUiSymbols(content) {
         }
     }
 
-    return { classes, methods, locators };
+    return { parser: 'regex', classes, methods, locators };
+}
+
+function extractApiSymbolsAst(content, filePath) {
+    const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true);
+    const schemas = [];
+    const methods = [];
+    const lineOf = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+
+    const visit = (node) => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+            const initText = node.initializer.getText(sf);
+            if (initText.includes('z.object(')) {
+                const requiredFields = [];
+                const optionalFields = [];
+                const findObj = (n) => {
+                    if (ts.isObjectLiteralExpression(n)) {
+                        for (const prop of n.properties) {
+                            if (ts.isPropertyAssignment(prop)) {
+                                const fname = prop.name.getText(sf).replace(/^['"]|['"]$/g, '');
+                                const fval = prop.initializer.getText(sf);
+                                if (/\.optional\(|\.nullish\(/.test(fval)) optionalFields.push(fname);
+                                else requiredFields.push(fname);
+                            }
+                        }
+                        return;
+                    }
+                    ts.forEachChild(n, findObj);
+                };
+                findObj(node.initializer);
+                schemas.push({ name: node.name.text, line: lineOf(node), requiredFields, optionalFields });
+            }
+        } else if ((ts.isMethodDeclaration(node) || ts.isFunctionDeclaration(node)) && node.name) {
+            const name = node.name.getText(sf);
+            const params = node.parameters.map((p) => p.getText(sf)).join(', ');
+            const returnType = node.type ? node.type.getText(sf) : '';
+            methods.push({ name, params, returnType, line: lineOf(node) });
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return { kind: 'ts', parser: 'ts-ast', schemas, methods };
 }
 
 function extractApiSymbols(content, filePath) {
@@ -122,6 +223,14 @@ function extractApiSymbols(content, filePath) {
             return { kind: 'openapi', endpoints: paths, schemas };
         } catch {
             return { kind: 'json', endpoints: [], schemas: [] };
+        }
+    }
+
+    if (ts) {
+        try {
+            return extractApiSymbolsAst(content, filePath);
+        } catch {
+            // fallback to regex
         }
     }
 
@@ -223,7 +332,7 @@ export function refreshCache(repoRoot = process.cwd(), atlas = 'all') {
                 sha256: sha256File(full),
                 updatedAtMs: Date.now(),
                 invalidated: false,
-                symbols: extractUiSymbols(content),
+                symbols: extractUiSymbols(content, full),
             };
         }
         writeAtlas(cacheDirAbs, 'ui', { schemaVersion: 1, atlas: 'ui', entries });
